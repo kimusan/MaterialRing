@@ -18,8 +18,11 @@ interface HeartRateDao {
     )
     fun observeBetween(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<HeartRateSample>>
 
-    @Query("SELECT * FROM heart_rate_samples WHERE profileId = :profileId ORDER BY epochMs DESC LIMIT 1")
-    fun observeLatest(profileId: Long): Flow<HeartRateSample?>
+    @Query(
+        "SELECT * FROM heart_rate_samples WHERE profileId = :profileId " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac) ORDER BY epochMs DESC LIMIT 1",
+    )
+    fun observeLatest(profileId: Long, ringMac: String? = null): Flow<HeartRateSample?>
 
     @Query("SELECT COALESCE(AVG(bpm), 0) FROM heart_rate_samples WHERE profileId = :profileId AND epochMs BETWEEN :from AND :to")
     fun observeAverageBetween(profileId: Long, from: Long, to: Long): Flow<Int>

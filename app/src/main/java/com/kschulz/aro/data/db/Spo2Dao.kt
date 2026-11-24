@@ -18,6 +18,9 @@ interface Spo2Dao {
     )
     fun observeBetween(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<Spo2Sample>>
 
-    @Query("SELECT * FROM spo2_samples WHERE profileId = :profileId ORDER BY epochMs DESC LIMIT 1")
-    fun observeLatest(profileId: Long): Flow<Spo2Sample?>
+    @Query(
+        "SELECT * FROM spo2_samples WHERE profileId = :profileId " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac) ORDER BY epochMs DESC LIMIT 1",
+    )
+    fun observeLatest(profileId: Long, ringMac: String? = null): Flow<Spo2Sample?>
 }

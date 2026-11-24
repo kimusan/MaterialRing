@@ -54,10 +54,10 @@ class HealthRepository @Inject constructor(
             }
         }
 
-    fun observeTodaySteps(todayEpochDay: Long): Flow<StepDay?> =
+    fun observeTodaySteps(todayEpochDay: Long, ringMac: String? = null): Flow<StepDay?> =
         scoped(null) { pid ->
-            steps.observeForDate(pid, todayEpochDay).map { rows ->
-                combineStepDaysByDate(rows).firstOrNull()
+            steps.observeForDate(pid, todayEpochDay, ringMac).map { rows ->
+                if (ringMac == null) combineStepDaysByDate(rows).firstOrNull() else rows.firstOrNull()
             }
         }
 
@@ -75,8 +75,8 @@ class HealthRepository @Inject constructor(
     fun observeSleepSegmentsBetween(from: Long, to: Long, ringMac: String? = null): Flow<List<SleepSegment>> =
         scoped(emptyList()) { pid -> sleep.observeSegmentsForWindow(pid, from, to, ringMac) }
 
-    fun observeLatestMainSleep(): Flow<SleepSession?> =
-        scoped(null) { pid -> sleep.observeLatestMain(pid) }
+    fun observeLatestMainSleep(ringMac: String? = null): Flow<SleepSession?> =
+        scoped(null) { pid -> sleep.observeLatestMain(pid, ringMac) }
 
     fun observeSegments(sessionId: Long): Flow<List<SleepSegment>> =
         sleep.segments(sessionId)
@@ -111,8 +111,8 @@ class HealthRepository @Inject constructor(
     fun observeHeartRateBetween(from: Long, to: Long, ringMac: String? = null): Flow<List<HeartRateSample>> =
         scoped(emptyList()) { pid -> heartRate.observeBetween(pid, from, to, ringMac) }
 
-    fun observeLatestHeartRate(): Flow<HeartRateSample?> =
-        scoped(null) { pid -> heartRate.observeLatest(pid) }
+    fun observeLatestHeartRate(ringMac: String? = null): Flow<HeartRateSample?> =
+        scoped(null) { pid -> heartRate.observeLatest(pid, ringMac) }
 
     fun observeAverageHeartRate(from: Long, to: Long): Flow<Int> =
         scoped(0) { pid -> heartRate.observeAverageBetween(pid, from, to) }
@@ -128,8 +128,8 @@ class HealthRepository @Inject constructor(
     fun observeBloodPressureBetween(from: Long, to: Long, ringMac: String? = null): Flow<List<BloodPressure>> =
         scoped(emptyList()) { pid -> bloodPressure.observeBetween(pid, from, to, ringMac) }
 
-    fun observeLatestBloodPressure(): Flow<BloodPressure?> =
-        scoped(null) { pid -> bloodPressure.observeLatest(pid) }
+    fun observeLatestBloodPressure(ringMac: String? = null): Flow<BloodPressure?> =
+        scoped(null) { pid -> bloodPressure.observeLatest(pid, ringMac) }
 
     fun observeLatestManualBloodPressure(): Flow<BloodPressure?> =
         scoped(null) { pid -> bloodPressure.observeLatestBySource(pid, BpSource.MANUAL) }
@@ -168,8 +168,8 @@ class HealthRepository @Inject constructor(
     fun observeSpo2Between(from: Long, to: Long, ringMac: String? = null): Flow<List<Spo2Sample>> =
         scoped(emptyList()) { pid -> spo2.observeBetween(pid, from, to, ringMac) }
 
-    fun observeLatestSpo2(): Flow<Spo2Sample?> =
-        scoped(null) { pid -> spo2.observeLatest(pid) }
+    fun observeLatestSpo2(ringMac: String? = null): Flow<Spo2Sample?> =
+        scoped(null) { pid -> spo2.observeLatest(pid, ringMac) }
 
     override suspend fun upsertSpo2(profileId: Long, samples: List<Spo2Sample>) {
         if (samples.isNotEmpty()) {
@@ -182,8 +182,8 @@ class HealthRepository @Inject constructor(
     fun observeTemperatureBetween(from: Long, to: Long, ringMac: String? = null): Flow<List<TemperatureSample>> =
         scoped(emptyList()) { pid -> temperature.observeBetween(pid, from, to, ringMac) }
 
-    fun observeLatestTemperature(): Flow<TemperatureSample?> =
-        scoped(null) { pid -> temperature.observeLatest(pid) }
+    fun observeLatestTemperature(ringMac: String? = null): Flow<TemperatureSample?> =
+        scoped(null) { pid -> temperature.observeLatest(pid, ringMac) }
 
     override suspend fun upsertTemperature(
         profileId: Long,
@@ -201,8 +201,8 @@ class HealthRepository @Inject constructor(
     fun observeStressBetween(from: Long, to: Long, ringMac: String? = null): Flow<List<StressSample>> =
         scoped(emptyList()) { pid -> stress.observeBetween(pid, from, to, ringMac) }
 
-    fun observeLatestStress(): Flow<StressSample?> =
-        scoped(null) { pid -> stress.observeLatest(pid) }
+    fun observeLatestStress(ringMac: String? = null): Flow<StressSample?> =
+        scoped(null) { pid -> stress.observeLatest(pid, ringMac) }
 
     override suspend fun upsertStress(
         profileId: Long,
@@ -252,6 +252,61 @@ class HealthRepository @Inject constructor(
                         ringMac = "",
                     )
                 }
+        }
+
+        /**
+         * Computes an on-the-fly hourly [BodyBatteryPoint] curve for a single ring from its
+         * filtered sleep sessions, heart rate samples, and daily steps.
+         */
+        fun computeRingBodyBattery(
+            fromHour: Long,
+            toHour: Long,
+            sessions: List<SleepSession>,
+            hrSamples: List<HeartRateSample>,
+            stepDays: List<StepDay>,
+        ): List<BodyBatteryPoint> {
+            if (toHour < fromHour) return emptyList()
+            val hasAnySignal = sessions.isNotEmpty() || hrSamples.isNotEmpty() || stepDays.any { it.steps > 0 }
+            if (!hasAnySignal) return emptyList()
+
+            val hrByHour = hrSamples
+                .filter { it.bpm > 0 }
+                .groupBy { it.epochMs / 3_600_000L }
+                .mapValues { (_, list) -> list.map { it.bpm }.average().toInt() }
+            val stepsByDay = stepDays.associate { it.date to it.steps }
+
+            val inputs = ArrayList<com.kschulz.aro.domain.BodyBatteryAlgorithm.HourlyInput>((toHour - fromHour + 1).toInt())
+            var hour = fromHour
+            while (hour <= toHour) {
+                val hourStartMs = hour * 3_600_000L
+                val hourEndMs = hourStartMs + 3_600_000L
+                var sleepMin = 0
+                for (s in sessions) {
+                    val overlapStart = kotlin.math.max(hourStartMs, s.startEpoch)
+                    val overlapEnd = kotlin.math.min(hourEndMs, s.endEpoch)
+                    if (overlapEnd > overlapStart) {
+                        sleepMin += ((overlapEnd - overlapStart) / 60_000L).toInt()
+                    }
+                }
+                sleepMin = sleepMin.coerceIn(0, 60)
+                val daySteps = stepsByDay[hour / 24L] ?: 0
+                val hourOfDay = ((hour % 24L) + 24L) % 24L
+                val hourlySteps = if (daySteps > 0 && sleepMin < 30 && hourOfDay in 7..22) {
+                    daySteps / 16
+                } else {
+                    0
+                }
+                inputs.add(
+                    com.kschulz.aro.domain.BodyBatteryAlgorithm.HourlyInput(
+                        epochHour = hour,
+                        sleepMinutes = sleepMin,
+                        meanHr = hrByHour[hour],
+                        steps = hourlySteps,
+                    ),
+                )
+                hour += 1
+            }
+            return com.kschulz.aro.domain.BodyBatteryAlgorithm.computeHourly(inputs)
         }
     }
 }

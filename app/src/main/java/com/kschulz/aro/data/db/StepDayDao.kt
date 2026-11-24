@@ -21,8 +21,11 @@ interface StepDayDao {
     )
     fun observeBetween(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<StepDay>>
 
-    @Query("SELECT * FROM step_days WHERE profileId = :profileId AND date = :date")
-    fun observeForDate(profileId: Long, date: Long): Flow<List<StepDay>>
+    @Query(
+        "SELECT * FROM step_days WHERE profileId = :profileId AND date = :date " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac)",
+    )
+    fun observeForDate(profileId: Long, date: Long, ringMac: String? = null): Flow<List<StepDay>>
 
     @Query("DELETE FROM step_days WHERE profileId = :profileId AND date < :before")
     suspend fun deleteBefore(profileId: Long, before: Long)

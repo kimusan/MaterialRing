@@ -61,6 +61,9 @@ class SettingsViewModel @Inject constructor(
     val useMetric: StateFlow<Boolean> =
         settings.observeUseMetric().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
 
+    val homeCombinedRings: StateFlow<Boolean> =
+        settings.observeHomeCombinedRings().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
     val autoHrInterval: StateFlow<Int> =
         settings.observeAutoHrInterval().stateIn(
             viewModelScope,
@@ -252,6 +255,12 @@ class SettingsViewModel @Inject constructor(
             profiles.getById(activeProfileId.value)?.let {
                 pushProfileSettingsToRing(it, metric)
             }
+        }
+    }
+
+    fun setHomeCombinedRings(combined: Boolean) {
+        viewModelScope.launch {
+            settings.setHomeCombinedRings(combined)
         }
     }
 

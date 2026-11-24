@@ -27,13 +27,17 @@ import com.kschulz.aro.ui.device.BlePermissions
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -56,6 +60,7 @@ data class LiveMeasurementState(
 /** The home dashboard: live vitals plus the latest stored readings for the active profile.
  *  Real-time values come straight from the command client; stored values are reactive Room
  *  flows scoped to the active profile (so switching profiles updates this screen instantly). */
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -85,28 +90,62 @@ class HomeViewModel @Inject constructor(
 
     private val todayEpochDay get() = time.todayEpochDay()
 
+    val homeCombinedRings: StateFlow<Boolean> =
+        settings.observeHomeCombinedRings()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
+
+    /**
+     * Emits `null` when "Combined results" is enabled (combining all rings), or the active ring's
+     * MAC address when "Active ring only" is selected.
+     */
+    private val homeRingMacFilter =
+        combine(
+            settings.observeHomeCombinedRings(),
+            devices.observeActive(),
+        ) { combined, ring ->
+            if (combined) null else (ring?.macAddress ?: "__NO_ACTIVE_RING__")
+        }.distinctUntilChanged()
+
     val today: StateFlow<StepDay?> =
-        health.observeTodaySteps(todayEpochDay)
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeTodaySteps(todayEpochDay, mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val latestHr: StateFlow<HeartRateSample?> =
-        health.observeLatestHeartRate()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestHeartRate(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val latestBp: StateFlow<BloodPressure?> =
-        health.observeLatestBloodPressure()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestBloodPressure(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val latestSpo2: StateFlow<Spo2Sample?> =
-        health.observeLatestSpo2()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestSpo2(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val latestTemperature: StateFlow<com.kschulz.aro.data.model.TemperatureSample?> =
-        health.observeLatestTemperature()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestTemperature(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val latestStress: StateFlow<com.kschulz.aro.data.model.StressSample?> =
-        health.observeLatestStress()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestStress(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val activeProtocol: StateFlow<com.kschulz.aro.data.ble.RingProtocol> =
@@ -116,11 +155,32 @@ class HomeViewModel @Inject constructor(
         command.featureSupport
 
     val latestSleep: StateFlow<SleepSession?> =
-        health.observeLatestMainSleep()
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                health.observeLatestMainSleep(mac)
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val bodyBattery: StateFlow<List<BodyBatteryPoint>> =
-        health.observeBodyBatteryBetween(todayEpochDay * 24, todayEpochDay * 24 + 23)
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                val fromHour = todayEpochDay * 24
+                val toHour = todayEpochDay * 24 + 23
+                if (mac == null) {
+                    health.observeBodyBatteryBetween(fromHour, toHour)
+                } else {
+                    val computedToHour = minOf(toHour, time.nowMillis() / 3_600_000L)
+                    val dayStartMs = time.dayStartEpochMs(todayEpochDay)
+                    val dayEndMs = time.dayStartEpochMs(todayEpochDay + 1)
+                    combine(
+                        health.observeSleepSessions(dayStartMs - 6 * 3_600_000L, dayEndMs, mac),
+                        health.observeHeartRateBetween(dayStartMs, dayEndMs, mac),
+                        health.observeStepsBetween(todayEpochDay, todayEpochDay, mac),
+                    ) { sessions, hrSamples, stepDays ->
+                        HealthRepository.computeRingBodyBattery(fromHour, computedToHour, sessions, hrSamples, stepDays)
+                    }
+                }
+            }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val activeProfile: StateFlow<Profile?> =

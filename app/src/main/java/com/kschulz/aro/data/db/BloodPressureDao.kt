@@ -19,8 +19,11 @@ interface BloodPressureDao {
     )
     fun observeBetween(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<BloodPressure>>
 
-    @Query("SELECT * FROM blood_pressure WHERE profileId = :profileId ORDER BY epochMs DESC LIMIT 1")
-    fun observeLatest(profileId: Long): Flow<BloodPressure?>
+    @Query(
+        "SELECT * FROM blood_pressure WHERE profileId = :profileId " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac) ORDER BY epochMs DESC LIMIT 1",
+    )
+    fun observeLatest(profileId: Long, ringMac: String? = null): Flow<BloodPressure?>
 
     @Query(
         "SELECT * FROM blood_pressure WHERE profileId = :profileId AND source = :source " +

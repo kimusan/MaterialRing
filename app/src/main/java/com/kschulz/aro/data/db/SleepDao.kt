@@ -46,8 +46,11 @@ interface SleepDao {
     )
     fun observeSegmentsForWindow(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<SleepSegment>>
 
-    @Query("SELECT * FROM sleep_sessions WHERE profileId = :profileId AND isNap = 0 ORDER BY startEpoch DESC LIMIT 1")
-    fun observeLatestMain(profileId: Long): Flow<SleepSession?>
+    @Query(
+        "SELECT * FROM sleep_sessions WHERE profileId = :profileId AND isNap = 0 " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac) ORDER BY startEpoch DESC LIMIT 1",
+    )
+    fun observeLatestMain(profileId: Long, ringMac: String? = null): Flow<SleepSession?>
 
     @Query("SELECT * FROM sleep_sessions WHERE profileId = :profileId AND startEpoch BETWEEN :from AND :to ORDER BY startEpoch DESC")
     suspend fun sessionsBetween(profileId: Long, from: Long, to: Long): List<SleepSession>

@@ -8,4 +8,5 @@ object SettingsKeys {
     const val AUTO_HR_INTERVAL_MIN = "auto_hr_interval_min"
     const val AUTO_BP_INTERVAL_MIN = "auto_bp_interval_min"
     const val AUTO_SPO2_INTERVAL_MIN = "auto_spo2_interval_min"
+    const val HOME_COMBINED_RINGS = "home_combined_rings"
 }

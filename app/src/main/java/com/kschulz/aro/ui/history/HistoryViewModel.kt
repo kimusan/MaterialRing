@@ -218,62 +218,11 @@ class HistoryViewModel @Inject constructor(
                     health.observeHeartRateBetween(time.dayStartEpochMs(q.fromDay), time.dayStartEpochMs(q.toDay + 1), q.ringMac),
                     health.observeStepsBetween(q.fromDay, q.toDay, q.ringMac),
                 ) { sessions, hrSamples, stepDays ->
-                    computeRingBodyBattery(fromHour, toHour, sessions, hrSamples, stepDays)
+                    HealthRepository.computeRingBodyBattery(fromHour, toHour, sessions, hrSamples, stepDays)
                 }
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    private fun computeRingBodyBattery(
-        fromHour: Long,
-        toHour: Long,
-        sessions: List<SleepSession>,
-        hrSamples: List<HeartRateSample>,
-        stepDays: List<StepDay>,
-    ): List<BodyBatteryPoint> {
-        if (toHour < fromHour) return emptyList()
-        val hasAnySignal = sessions.isNotEmpty() || hrSamples.isNotEmpty() || stepDays.any { it.steps > 0 }
-        if (!hasAnySignal) return emptyList()
-
-        val hrByHour = hrSamples
-            .filter { it.bpm > 0 }
-            .groupBy { it.epochMs / 3_600_000L }
-            .mapValues { (_, list) -> list.map { it.bpm }.average().toInt() }
-        val stepsByDay = stepDays.associate { it.date to it.steps }
-
-        val inputs = ArrayList<BodyBatteryAlgorithm.HourlyInput>((toHour - fromHour + 1).toInt())
-        var hour = fromHour
-        while (hour <= toHour) {
-            val hourStartMs = hour * 3_600_000L
-            val hourEndMs = hourStartMs + 3_600_000L
-            var sleepMin = 0
-            for (s in sessions) {
-                val overlapStart = max(hourStartMs, s.startEpoch)
-                val overlapEnd = min(hourEndMs, s.endEpoch)
-                if (overlapEnd > overlapStart) {
-                    sleepMin += ((overlapEnd - overlapStart) / 60_000L).toInt()
-                }
-            }
-            sleepMin = sleepMin.coerceIn(0, 60)
-            val daySteps = stepsByDay[hour / 24L] ?: 0
-            val hourOfDay = ((hour % 24L) + 24L) % 24L
-            val hourlySteps = if (daySteps > 0 && sleepMin < 30 && hourOfDay in 7..22) {
-                daySteps / 16
-            } else {
-                0
-            }
-            inputs.add(
-                BodyBatteryAlgorithm.HourlyInput(
-                    epochHour = hour,
-                    sleepMinutes = sleepMin,
-                    meanHr = hrByHour[hour],
-                    steps = hourlySteps,
-                ),
-            )
-            hour += 1
-        }
-        return BodyBatteryAlgorithm.computeHourly(inputs)
-    }
 
     fun syncNow() {
         if (_syncing.value) return

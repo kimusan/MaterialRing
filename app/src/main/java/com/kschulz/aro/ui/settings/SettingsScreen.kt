@@ -59,6 +59,7 @@ fun SettingsScreen(
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val hcEnabled by viewModel.healthConnectEnabled.collectAsStateWithLifecycle()
     val useMetric by viewModel.useMetric.collectAsStateWithLifecycle()
+    val homeCombinedRings by viewModel.homeCombinedRings.collectAsStateWithLifecycle()
     val autoHrInterval by viewModel.autoHrInterval.collectAsStateWithLifecycle()
     val autoBpInterval by viewModel.autoBpInterval.collectAsStateWithLifecycle()
     val autoSpo2Interval by viewModel.autoSpo2Interval.collectAsStateWithLifecycle()
@@ -204,6 +205,29 @@ fun SettingsScreen(
                         )
                     }
                     Switch(checked = useMetric, onCheckedChange = viewModel::setUseMetric)
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(16.dp).fillMaxWidth(),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Combine all rings on main view", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            if (homeCombinedRings) {
+                                "Main view shows combined results from all rings"
+                            } else {
+                                "Main view shows only the active ring (${activeRing?.displayName ?: "none"})"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = homeCombinedRings, onCheckedChange = viewModel::setHomeCombinedRings)
                 }
             }
         }

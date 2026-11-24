@@ -18,6 +18,9 @@ interface TemperatureDao {
     )
     fun observeBetween(profileId: Long, from: Long, to: Long, ringMac: String? = null): Flow<List<TemperatureSample>>
 
-    @Query("SELECT * FROM temperature_samples WHERE profileId = :profileId ORDER BY epochMs DESC LIMIT 1")
-    fun observeLatest(profileId: Long): Flow<TemperatureSample?>
+    @Query(
+        "SELECT * FROM temperature_samples WHERE profileId = :profileId " +
+            "AND (:ringMac IS NULL OR ringMac = :ringMac) ORDER BY epochMs DESC LIMIT 1",
+    )
+    fun observeLatest(profileId: Long, ringMac: String? = null): Flow<TemperatureSample?>
 }

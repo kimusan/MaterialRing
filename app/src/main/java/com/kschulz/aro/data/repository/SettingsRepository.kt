@@ -48,6 +48,20 @@ class SettingsRepository @Inject constructor(
         dao.upsert(AppSetting(SettingsKeys.USE_METRIC_UNITS, if (metric) 1L else 0L))
     }
 
+    /**
+     * Whether the main (Home) view combines data from all rings (`true`, default)
+     * or shows only data from the currently active ring (`false`).
+     */
+    fun observeHomeCombinedRings(): Flow<Boolean> =
+        dao.observe(SettingsKeys.HOME_COMBINED_RINGS)
+            .map { (it?.value ?: 1L) == 1L }
+            .distinctUntilChanged()
+            .catch { emitAll(flowOf(true)) }
+
+    suspend fun setHomeCombinedRings(combined: Boolean) {
+        dao.upsert(AppSetting(SettingsKeys.HOME_COMBINED_RINGS, if (combined) 1L else 0L))
+    }
+
     /** Auto heart-rate interval in minutes (0 = off). Default 30 min. */
     fun observeAutoHrInterval(): Flow<Int> =
         dao.observe(SettingsKeys.AUTO_HR_INTERVAL_MIN)
