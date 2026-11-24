@@ -244,6 +244,48 @@ class HomeViewModel @Inject constructor(
                 }
             }
         }
+        // Ingest unsolicited or pushed Luck Ring / L17 K6 health notifications in real time.
+        viewModelScope.launch {
+            command.luckHealthPackets.collect { pkt ->
+                val profileId = settings.observeActiveProfileId().first()
+                if (profileId == SettingsRepository.NO_PROFILE) return@collect
+                val batch = com.kschulz.aro.data.ble.LuckRingProtocol.parsePacket(
+                    profileId = profileId,
+                    todayEpochDay = time.todayEpochDay(),
+                    nowEpochMs = time.nowMillis(),
+                    dataType = pkt.dataType,
+                    payload = pkt.payload,
+                )
+                if (batch.steps.isNotEmpty()) health.upsertSteps(profileId, batch.steps)
+                if (batch.heartRates.isNotEmpty()) {
+                    health.upsertHeartRate(profileId, batch.heartRates)
+                    val bpInterval = settings.observeAutoBpInterval().first()
+                    if (bpInterval > 0) {
+                        val slotMs = bpInterval.coerceAtLeast(15) * 60_000L
+                        val prof = activeProfile.value
+                        val age = prof?.age(time.localClock().year) ?: 30
+                        val sbpBase = prof?.sbpBaseline ?: Profile.DEFAULT_SBP_BASELINE
+                        val dbpBase = prof?.dbpBaseline ?: Profile.DEFAULT_DBP_BASELINE
+                        val autoBp = batch.heartRates
+                            .filter { it.bpm in 40..200 }
+                            .groupBy { it.epochMs / slotMs }
+                            .map { (slot, list) ->
+                                val avgBpm = list.map { it.bpm }.average().toInt()
+                                val (sbp, dbp) = RingPayloads.estimateBpFromPpgRaw(avgBpm, age, sbpBase, dbpBase)
+                                BloodPressure(profileId, slot * slotMs, sbp, dbp, BpSource.AUTO)
+                            }
+                        if (autoBp.isNotEmpty()) health.upsertBloodPressure(profileId, autoBp)
+                    }
+                }
+                if (batch.bloodPressures.isNotEmpty()) health.upsertBloodPressure(profileId, batch.bloodPressures)
+                if (batch.spo2Samples.isNotEmpty()) health.upsertSpo2(profileId, batch.spo2Samples)
+                if (batch.temperatures.isNotEmpty()) health.upsertTemperature(profileId, batch.temperatures)
+                if (batch.stressSamples.isNotEmpty()) health.upsertStress(profileId, batch.stressSamples)
+                for ((session, segments) in batch.sleepSessions) {
+                    health.upsertSleep(profileId, session, segments)
+                }
+            }
+        }
     }
 
     /** First-run guard: create a default profile and activate it when none exist, so the
@@ -309,7 +351,7 @@ class HomeViewModel @Inject constructor(
         startLiveMeasurement(RingPayloads.MEASURE_TYPE_SPO2)
     }
 
-    /** Live skin/body temperature measurement for SMART_RING / JRing (0x37/0x38) and Samsung Galaxy Ring (CH11 MSG 5 / CH10 225). */
+    /** Live skin/body temperature measurement for SMART_RING / JRing (0x37/0x38), Samsung Galaxy Ring (CH11 MSG 5 / CH10 225), and Luck Ring L17 (DATA_TYPE_REAL_TEMP 46). */
     fun startTemperatureMeasurement() {
         measurementJob?.cancel()
         measurementJob = viewModelScope.launch {
@@ -325,29 +367,49 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
             _lastSync.value = "Measuring temperature..."
-            if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.SAMSUNG) {
-                val sgr = com.kschulz.aro.data.ble.SamsungRingProtocol
-                command.send(
-                    sgr.commandKey(sgr.CHANNEL_SETTINGS, sgr.SETTINGS_MSG_RING_TEMPERATURE_INFO),
-                )
-                command.send(
-                    sgr.commandKey(sgr.CHANNEL_HEALTH, sgr.HEALTH_MSG_REQUEST_DATA),
-                    byteArrayOf(0x01, sgr.FEATURE_SKIN_TEMPERATURE.toByte()),
-                )
-            } else {
-                command.send(
-                    com.kschulz.aro.data.ble.JRingProtocol.CMD_TEMP_MODE,
-                    com.kschulz.aro.data.ble.JRingProtocol.buildTemperatureModePayload(true),
-                )
+            when (command.activeProtocol) {
+                com.kschulz.aro.data.ble.RingProtocol.SAMSUNG -> {
+                    val sgr = com.kschulz.aro.data.ble.SamsungRingProtocol
+                    command.send(
+                        sgr.commandKey(sgr.CHANNEL_SETTINGS, sgr.SETTINGS_MSG_RING_TEMPERATURE_INFO),
+                    )
+                    command.send(
+                        sgr.commandKey(sgr.CHANNEL_HEALTH, sgr.HEALTH_MSG_REQUEST_DATA),
+                        byteArrayOf(0x01, sgr.FEATURE_SKIN_TEMPERATURE.toByte()),
+                    )
+                }
+                com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
+                    val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                    command.send(
+                        luck.DATA_TYPE_REAL_TEMP,
+                        luck.buildRealTempPayload(enable = true),
+                    )
+                }
+                else -> {
+                    command.send(
+                        com.kschulz.aro.data.ble.JRingProtocol.CMD_TEMP_MODE,
+                        com.kschulz.aro.data.ble.JRingProtocol.buildTemperatureModePayload(true),
+                    )
+                }
             }
             val reading = withTimeoutOrNull(10_000L) {
                 command.liveTemperatures.first()
             }
-            if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.JRING) {
-                command.send(
-                    com.kschulz.aro.data.ble.JRingProtocol.CMD_TEMP_MODE,
-                    com.kschulz.aro.data.ble.JRingProtocol.buildTemperatureModePayload(false),
-                )
+            when (command.activeProtocol) {
+                com.kschulz.aro.data.ble.RingProtocol.JRING -> {
+                    command.send(
+                        com.kschulz.aro.data.ble.JRingProtocol.CMD_TEMP_MODE,
+                        com.kschulz.aro.data.ble.JRingProtocol.buildTemperatureModePayload(false),
+                    )
+                }
+                com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
+                    val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                    command.send(
+                        luck.DATA_TYPE_REAL_TEMP,
+                        luck.buildRealTempPayload(enable = false),
+                    )
+                }
+                else -> {}
             }
             if (reading != null) {
                 val nowMs = time.nowMillis()
@@ -415,6 +477,17 @@ class HomeViewModel @Inject constructor(
                     sgr.commandKey(sgr.CHANNEL_HEALTH, sgr.HEALTH_MSG_WEARABLE_EXCHANGE),
                     frame.bytes.copyOfRange(3, frame.bytes.size),
                 )
+            }
+            com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
+                val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                when (type) {
+                    RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE ->
+                        command.send(luck.DATA_TYPE_REAL_BP, luck.buildRealBpPayload(enable = false, sbp = value1, dbp = value2))
+                    RingPayloads.MEASURE_TYPE_SPO2 ->
+                        command.send(luck.DATA_TYPE_REAL_O2, luck.buildRealSpo2Payload(enable = false, spo2 = value1))
+                    else ->
+                        command.send(luck.DATA_TYPE_REAL_HR, luck.buildRealHrPayload(enable = false))
+                }
             }
             com.kschulz.aro.data.ble.RingProtocol.OUDMON -> {
                 command.send(
@@ -567,6 +640,17 @@ class HomeViewModel @Inject constructor(
                         sgr.commandKey(sgr.CHANNEL_HEALTH, sgr.HEALTH_MSG_WEARABLE_EXCHANGE),
                         frame.bytes.copyOfRange(3, frame.bytes.size),
                     )
+                }
+                com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
+                    val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                    when (type) {
+                        RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE ->
+                            command.send(luck.DATA_TYPE_REAL_BP, luck.buildRealBpPayload(enable = true))
+                        RingPayloads.MEASURE_TYPE_SPO2 ->
+                            command.send(luck.DATA_TYPE_REAL_O2, luck.buildRealSpo2Payload(enable = true))
+                        else ->
+                            command.send(luck.DATA_TYPE_REAL_HR, luck.buildRealHrPayload(enable = true))
+                    }
                 }
                 com.kschulz.aro.data.ble.RingProtocol.OUDMON -> {
                     command.send(

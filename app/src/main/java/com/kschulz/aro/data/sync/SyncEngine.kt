@@ -2,6 +2,7 @@ package com.kschulz.aro.data.sync
 
 import com.kschulz.aro.data.ble.ByteOrder
 import com.kschulz.aro.data.ble.AroDbg
+import com.kschulz.aro.data.ble.LuckRingProtocol
 import com.kschulz.aro.data.ble.Opcodes
 import com.kschulz.aro.data.ble.RingCommand
 import com.kschulz.aro.data.ble.RingPayloads
@@ -64,6 +65,16 @@ class SyncEngine @Inject constructor(
                 profile = profile,
                 hrIntervalMinutes = hrIntervalMinutes,
                 bpIntervalMinutes = bpIntervalMinutes,
+            )
+        }
+        if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.LUCK_RING) {
+            return syncLuckRing(
+                profileId = profileId,
+                time = time,
+                profile = profile,
+                hrIntervalMinutes = hrIntervalMinutes,
+                bpIntervalMinutes = bpIntervalMinutes,
+                spo2IntervalMinutes = spo2IntervalMinutes,
             )
         }
 
@@ -254,6 +265,33 @@ class SyncEngine @Inject constructor(
             applyMonitoringIntervals(hrIntervalMinutes, bpIntervalMinutes, spo2IntervalMinutes)
             return
         }
+        if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.LUCK_RING) {
+            val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+            val currentYear = time.localClock().year
+            command.request(
+                luck.DATA_TYPE_USERINFO,
+                luck.buildUserInfoPayload(
+                    userId = 1,
+                    gender = profile.gender,
+                    age = profile.age(currentYear),
+                    heightCm = profile.heightCm,
+                    weightKg = profile.weightKg,
+                ),
+                timeoutMs = 500L,
+            )
+            command.request(
+                luck.DATA_TYPE_SET_TARGET,
+                luck.buildGoalPayload(
+                    goalSteps = profile.goalSteps,
+                    goalDistanceMeters = profile.goalDistanceMeters,
+                    goalCalories = profile.goalCalories,
+                    goalSleepMinutes = profile.goalSleepMinutes,
+                ),
+                timeoutMs = 500L,
+            )
+            applyMonitoringIntervals(hrIntervalMinutes, bpIntervalMinutes, spo2IntervalMinutes)
+            return
+        }
         val currentYear = time.localClock().year
         val timeSettingPayload = RingPayloads.buildTimeSettingPayload(
             gender = profile.gender,
@@ -289,7 +327,7 @@ class SyncEngine @Inject constructor(
         spo2IntervalMinutes: Int,
     ) {
         if (!command.isConnected) return
-        // On rings like Oudmon R03, JRing SMART_RING, and Samsung Galaxy Ring where continuous BP
+        // On rings like Oudmon R03, JRing SMART_RING, Samsung Galaxy Ring, and Luck Ring L17 where continuous BP
         // relies on background optical PPG measurements scheduled via the ring's HR monitor timer,
         // ensure the optical sensor runs at least as often as bpIntervalMinutes whenever continuous
         // BP is enabled.
@@ -327,6 +365,19 @@ class SyncEngine @Inject constructor(
             )
             return
         }
+        if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.LUCK_RING) {
+            val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+            command.request(
+                cmd = luck.DATA_TYPE_HEART_AUTO_SWITCH,
+                payload = luck.buildAutoHeartSwitchPayload(
+                    hrEnabled = effectiveHrInterval > 0,
+                    intervalMinutes = effectiveHrInterval.coerceAtLeast(10),
+                    spo2Enabled = spo2IntervalMinutes > 0,
+                ),
+                timeoutMs = 600L,
+            )
+            return
+        }
 
         val autoHrSwitch = RingPayloads.buildAutoHrSwitchPayload(
             enabled = effectiveHrInterval > 0,
@@ -345,6 +396,166 @@ class SyncEngine @Inject constructor(
             intervalMinutes = spo2IntervalMinutes.coerceAtLeast(30),
         )
         command.request(Opcodes.AUTO_SPO2_SETTING, autoSpo2Switch)
+    }
+
+    /**
+     * Sync path for Luck Ring / L17 (`ce.com.cenewbluesdk` K6 protocol, `0xF618` service, 20-byte `CEProtocolB`).
+     * Sends pair confirmation (`120`), time sync (`104`), auto-HR/SpO2 switch (`128`), composite app sync (`110`
+     * with `DATA_TYPE_GET_DEV_DATA = 124`), and queries `DATA_TYPE_DEV_SYNC` (`9`), `DATA_TYPE_REAL_SPORT` (`4`),
+     * `DATA_TYPE_SLEEP` (`6`), and historical vital records (`5`, `7`, `8`, `18`, `20`, `40`, `41`, `42`, `47`, `50`).
+     */
+    private suspend fun syncLuckRing(
+        profileId: Long,
+        time: TimeSource,
+        profile: Profile?,
+        hrIntervalMinutes: Int,
+        bpIntervalMinutes: Int,
+        spo2IntervalMinutes: Int,
+    ): SyncResult {
+        val nowMs = time.nowMillis()
+        val today = time.todayEpochDay()
+        val currentYear = time.localClock().year
+        val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+        val tzOffsetMs = java.util.TimeZone.getDefault().getOffset(nowMs)
+
+        // 1. Send pair finish (120) and time sync (104).
+        command.request(
+            cmd = luck.DATA_TYPE_PAIR_FINISH,
+            payload = luck.buildPairFinishPayload(),
+            timeoutMs = 400L,
+        )
+        command.request(
+            cmd = luck.DATA_TYPE_TIME,
+            payload = luck.buildTimeSyncPayload(nowMs, tzOffsetMs),
+            timeoutMs = 400L,
+        )
+
+        // 2. Apply user profile, goals, and continuous monitoring schedule (128).
+        if (profile != null) {
+            syncProfileSettings(
+                profile = profile,
+                time = time,
+                hrIntervalMinutes = hrIntervalMinutes,
+                bpIntervalMinutes = bpIntervalMinutes,
+                spo2IntervalMinutes = spo2IntervalMinutes,
+            )
+        } else {
+            applyMonitoringIntervals(hrIntervalMinutes, bpIntervalMinutes, spo2IntervalMinutes)
+        }
+
+        // 3. Send composite App Sync (110, K6_MixInfoStruct with Property 124 [01 FF FF 00 00]),
+        // which triggers the ring to push its cached health records.
+        val appSyncPayload = luck.buildAppSyncPayload(
+            epochMs = nowMs,
+            tzOffsetMs = tzOffsetMs,
+            profile = profile,
+            currentYear = currentYear,
+        )
+        var merged = LuckRingProtocol.ParsedHealthBatch()
+
+        command.request(
+            cmd = luck.DATA_TYPE_APP_SYNC,
+            payload = appSyncPayload,
+            timeoutMs = 800L,
+        )?.let { rsp ->
+            val batch = luck.parsePacket(profileId, today, nowMs, rsp.cmd, rsp.payload)
+            merged = with(luck) { merged.mergeWith(batch) }
+        }
+
+        // 4. Request Dev Sync (9), Sport Sync (4), Sleep Sync (6), and history data types.
+        val queryTypes = listOf(
+            luck.DATA_TYPE_DEV_SYNC,
+            luck.DATA_TYPE_REAL_SPORT,
+            luck.DATA_TYPE_HISTORY_SPORT,
+            luck.DATA_TYPE_SLEEP,
+            luck.DATA_TYPE_REAL_HEART,
+            luck.DATA_TYPE_HISTORY_HEART,
+            luck.DATA_TYPE_HISTORY_BP,
+            luck.DATA_TYPE_HISTORY_O2,
+            luck.DATA_TYPE_HISTORY_HRV,
+            luck.DATA_TYPE_HISTORY_TEMP,
+        )
+        for (dt in queryTypes) {
+            val frames = command.collectUntil(
+                cmd = dt,
+                payload = null,
+                shouldStop = { true },
+                maxPackets = 4,
+                timeoutMs = 450L,
+            )
+            for (frame in frames) {
+                val batch = luck.parsePacket(profileId, today, nowMs, dt, frame.payload)
+                merged = with(luck) { merged.mergeWith(batch) }
+            }
+        }
+
+        var stepsCount = 0
+        var hrCount = 0
+        var bpCount = 0
+        var spo2Count = 0
+        var sleepCount = 0
+
+        if (merged.steps.isNotEmpty()) {
+            health.upsertSteps(profileId, merged.steps)
+            stepsCount += merged.steps.size
+        }
+        if (merged.heartRates.isNotEmpty()) {
+            health.upsertHeartRate(profileId, merged.heartRates)
+            if (merged.stressSamples.isEmpty()) {
+                health.upsertStress(profileId, deriveStressFromHr(profileId, merged.heartRates))
+            }
+            hrCount += merged.heartRates.size
+        }
+        if (merged.bloodPressures.isNotEmpty()) {
+            health.upsertBloodPressure(profileId, merged.bloodPressures)
+            bpCount += merged.bloodPressures.size
+        }
+        if (bpIntervalMinutes > 0 && merged.heartRates.isNotEmpty()) {
+            val slotMs = bpIntervalMinutes.coerceAtLeast(15) * 60_000L
+            val existingSlots = merged.bloodPressures.map { it.epochMs / slotMs }.toSet()
+            val derivedBp = deriveAutoBpFromHr(
+                profileId = profileId,
+                samples = merged.heartRates,
+                profile = profile,
+                time = time,
+                bpIntervalMinutes = bpIntervalMinutes,
+            ).filter { (it.epochMs / slotMs) !in existingSlots }
+            if (derivedBp.isNotEmpty()) {
+                health.upsertBloodPressure(profileId, derivedBp)
+                bpCount += derivedBp.size
+            }
+        }
+        if (merged.spo2Samples.isNotEmpty()) {
+            health.upsertSpo2(profileId, merged.spo2Samples)
+            spo2Count += merged.spo2Samples.size
+        }
+        if (merged.temperatures.isNotEmpty()) {
+            health.upsertTemperature(profileId, merged.temperatures)
+        }
+        if (merged.stressSamples.isNotEmpty()) {
+            health.upsertStress(profileId, merged.stressSamples)
+        }
+        for ((session, segments) in merged.sleepSessions) {
+            health.upsertSleep(profileId, session, segments)
+            sleepCount += 1
+        }
+
+        val windowStartHour = time.epochDayForOffset(6) * 24
+        val nowHour = nowMs / 3_600_000L
+        val windowEndHour = minOf(today * 24 + 23, nowHour)
+        runCatching { bodyBattery.recompute(profileId, windowStartHour, windowEndHour) }
+
+        AroDbg.d("luck sync done: steps=$stepsCount hr=$hrCount bp=$bpCount spo2=$spo2Count sleep=$sleepCount")
+        return SyncResult(
+            connected = true,
+            daysSynced = 1,
+            steps = stepsCount,
+            bpReadings = bpCount,
+            hrSamples = hrCount,
+            spo2Samples = spo2Count,
+            sleepSessions = sleepCount,
+            distributionCleared = true,
+        )
     }
 
     /**

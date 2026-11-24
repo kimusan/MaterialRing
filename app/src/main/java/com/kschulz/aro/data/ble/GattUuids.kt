@@ -45,4 +45,7 @@ object GattUuids {
     val SAMSUNG_FOTA_SERVICE: UUID = UUID.fromString("00001b1a-0000-1000-8000-00805f9b34fb")
     val SAMSUNG_WRITE_CHARACTERISTIC: UUID = UUID.fromString("63e30bad-4206-4596-839f-e47cbf7a4b5d")
     val SAMSUNG_NOTIFY_CHARACTERISTIC: UUID = UUID.fromString("797ae4e9-2e58-4fe8-b48d-b5c79599fb9b")
+
+    // Luck Ring / L17 (ce.com.cenewbluesdk CEDevK6Proxy, 20-byte CEProtocolB framing)
+    val LUCK_RING_SERVICE: UUID = UUID.fromString("0000f618-0000-1000-8000-00805f9b34fb")
 }

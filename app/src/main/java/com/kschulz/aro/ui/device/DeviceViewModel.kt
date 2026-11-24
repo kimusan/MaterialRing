@@ -159,6 +159,12 @@ class DeviceViewModel @Inject constructor(
                 )
                 command.refreshBattery()
             }
+            com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
+                val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                command.send(luck.DATA_TYPE_PAIR_FINISH, luck.buildPairFinishPayload())
+                command.send(luck.DATA_TYPE_TIME, luck.buildTimeSyncPayload(time.nowMillis()))
+                command.refreshBattery()
+            }
             com.kschulz.aro.data.ble.RingProtocol.OUDMON -> {
                 val clock = time.localClock()
                 val timePayload = RingPayloads.buildSetTimePayload(
@@ -173,8 +179,11 @@ class DeviceViewModel @Inject constructor(
                 command.refreshBattery()
             }
         }
-        transport.readDeviceInfo()?.let { (hw, fw) ->
-            devices.updateRevisions(mac, hw, fw)
+        val devInfo = transport.readDeviceInfo()
+        if (devInfo != null) {
+            devices.updateRevisions(mac, devInfo.first, devInfo.second)
+        } else if (command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.LUCK_RING) {
+            devices.updateRevisions(mac, "K6 / L17", "Luck Ring")
         }
         _status.value = "Bound to $name"
     }

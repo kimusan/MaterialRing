@@ -383,6 +383,7 @@ class RingBleTransport @Inject constructor(
             val serialService = g.getService(GattUuids.SERIAL_PORT_SERVICE)
             val jringService = g.getService(GattUuids.JRING_SERVICE)
             val samsungService = g.getService(GattUuids.SAMSUNG_DATA_SERVICE)
+            val luckService = g.getService(GattUuids.LUCK_RING_SERVICE)
             val heartRateService = g.getService(GattUuids.HEART_RATE_SERVICE)
 
             val detectedProtocol: RingProtocol
@@ -427,6 +428,24 @@ class RingBleTransport @Inject constructor(
                 // Subscribe to standard BLE Heart Rate Service (0x180D / 0x2A37) as secondary notify
                 secNotify = heartRateService?.getCharacteristic(GattUuids.HEART_RATE_MEASUREMENT_CHARACTERISTIC)
                 runCatching { g.requestMtu(SamsungRingProtocol.REQUIRED_MTU) }
+            } else if (luckService != null) {
+                detectedProtocol = RingProtocol.LUCK_RING
+                // Matches ce.com.cenewbluesdk.bluetooth.CEBlueTooth_5: inside service 0xF618,
+                // notify char has PROPERTY_NOTIFY (0x10) and write char has PROPERTY_WRITE / WRITE_NO_RESPONSE.
+                val chars = luckService.characteristics.orEmpty()
+                nChar = chars.firstOrNull {
+                    (it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+                }
+                val writeMask = BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE
+                wChar = chars.firstOrNull {
+                    it !== nChar && (it.properties and writeMask) != 0
+                } ?: chars.firstOrNull {
+                    (it.properties and writeMask) != 0
+                } ?: chars.firstOrNull { it !== nChar }
+                secWrite = null
+                secNotify = null
+                runCatching { g.requestMtu(LuckRingProtocol.REQUIRED_MTU) }
             } else {
                 detectedProtocol = RingProtocol.OUDMON
                 wChar = null
@@ -446,7 +465,7 @@ class RingBleTransport @Inject constructor(
             AroDbg.d(
                 "protocol=$detectedProtocol cmdService=${cmdService != null} " +
                     "serialService=${serialService != null} jringService=${jringService != null} " +
-                    "samsungService=${samsungService != null} " +
+                    "samsungService=${samsungService != null} luckService=${luckService != null} " +
                     "writeChar=${wChar?.uuid} notifyChar=${nChar?.uuid} secNotify=${secNotify?.uuid}",
             )
             if (wChar == null || nChar == null) {
@@ -534,14 +553,16 @@ class RingBleTransport @Inject constructor(
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
-            synchronized(gattLock) {
+            val activeNotifyUuid = synchronized(gattLock) {
                 if (g !== gatt) return
+                notifyCharacteristic?.uuid
             }
             when (characteristic.uuid) {
                 GattUuids.COMMAND_NOTIFY_CHARACTERISTIC,
                 GattUuids.NOTIFICATION_CHARACTERISTIC,
                 GattUuids.JRING_NOTIFY_CHARACTERISTIC,
-                GattUuids.SAMSUNG_NOTIFY_CHARACTERISTIC -> {
+                GattUuids.SAMSUNG_NOTIFY_CHARACTERISTIC,
+                activeNotifyUuid -> {
                     AroDbg.d("notify ${value.size}B ${AroDbg.hex(value)}")
                     _notifies.tryEmit(value)
                 }

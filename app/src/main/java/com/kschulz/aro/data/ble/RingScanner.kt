@@ -51,11 +51,16 @@ class RingScanner @Inject constructor(
             val name = result.scanRecord?.deviceName ?: result.device?.name
             val serviceUuids = result.scanRecord?.serviceUuids?.map { it.uuid } ?: emptyList()
             val hasSamsungService = GattUuids.SAMSUNG_DATA_SERVICE in serviceUuids
-            if ((name != null && isSupportedRingName(name)) || hasSamsungService) {
+            val hasLuckService = GattUuids.LUCK_RING_SERVICE in serviceUuids
+            if ((name != null && isSupportedRingName(name)) || hasSamsungService || hasLuckService) {
                 val device = result.device
+                val fallbackName = when {
+                    hasLuckService -> "L17"
+                    else -> "Galaxy Ring"
+                }
                 _discoveries.tryEmit(
                     ScannedRing(
-                        name = name ?: "Galaxy Ring",
+                        name = name ?: fallbackName,
                         macAddress = device.address,
                         rssi = result.rssi,
                     ),
@@ -120,14 +125,15 @@ class RingScanner @Inject constructor(
     }
 
     companion object {
-        // Model prefixes the ring advertises with (the original app's scan list + JRing + Samsung Galaxy Ring).
-        // The advertising name is "<model>_<suffix>", e.g. R03_0202, or "Galaxy Ring (XXXX)".
+        // Model prefixes the ring advertises with (the original app's scan list + JRing + Samsung Galaxy Ring + Luck Ring L17).
+        // The advertising name is "<model>_<suffix>", e.g. R03_0202, "L17", or "Galaxy Ring (XXXX)".
         val MODEL_PREFIXES = listOf(
             "R01", "R02", "R03", "R04", "R05", "R06", "R11",
             "VK-5098", "MERLIN", "Hello Ring", "RING1", "boAtring",
             "Y25", "H59", "DS1314", "DS520", "DS12",
             "SMART_RING", "JRing",
             "Galaxy Ring", "SM-Q50", "Q500", "Q508", "Q509",
+            "L17", "Luck",
         )
 
         fun isSupportedRingName(name: String): Boolean =

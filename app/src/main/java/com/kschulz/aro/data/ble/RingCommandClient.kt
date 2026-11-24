@@ -86,6 +86,14 @@ class RingCommandClient @Inject constructor(
     )
     val samsungHealthPackets: SharedFlow<ByteArray> = _samsungHealthPackets.asSharedFlow()
 
+    private val _luckHealthPackets = MutableSharedFlow<LuckRingProtocol.K6Packet>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val luckHealthPackets: SharedFlow<LuckRingProtocol.K6Packet> = _luckHealthPackets.asSharedFlow()
+
+    private val luckReassembler = LuckRingProtocol.PacketReassembler()
+
     private var largeDataBuffer: ByteArray? = null
     private var largeDataExpectedLen: Int = 0
 
@@ -134,6 +142,24 @@ class RingCommandClient @Inject constructor(
                     routeSamsung(raw)
                     return@collect
                 }
+                if (activeProtocol == RingProtocol.LUCK_RING) {
+                    if (raw.isEmpty()) return@collect
+                    val packets = luckReassembler.onChunk(raw)
+                    for (pkt in packets) {
+                        AroDbg.d(
+                            "luck rx cmd=${pkt.cmd} dataType=${pkt.dataType} (0x${pkt.dataType.toString(16)}) " +
+                                "n=${pkt.n} len=${pkt.payload.size}B ${AroDbg.hex(pkt.payload)}",
+                        )
+                        if (pkt.cmd != LuckRingProtocol.CMD_TYPE_ACK &&
+                            pkt.dataType != LuckRingProtocol.DATA_TYPE_MOTION_DATA
+                        ) {
+                            val ack = LuckRingProtocol.buildAckFrame(pkt.dataType, pkt.n)
+                            scope.launch { transport.write(ack) }
+                        }
+                        routeLuckRing(pkt)
+                    }
+                    return@collect
+                }
                 val fullFrame = reassembleIfLargeData(raw) ?: return@collect
                 val parsed = codec.decode(fullFrame)
                 if (parsed == null) {
@@ -151,6 +177,7 @@ class RingCommandClient @Inject constructor(
                     _wearingState.value = null
                     largeDataBuffer = null
                     largeDataExpectedLen = 0
+                    luckReassembler.reset()
                     if (state == ConnectionState.DISCONNECTED) {
                         _batteryLevel.value = -1
                     }
@@ -196,10 +223,24 @@ class RingCommandClient @Inject constructor(
     private fun encodeFrame(cmd: Int, payload: ByteArray?): Frame = when (activeProtocol) {
         RingProtocol.JRING -> JRingProtocol.buildFrame(cmd, payload)
         RingProtocol.SAMSUNG -> SamsungRingProtocol.buildFrameFromCommandKey(cmd, payload)
+        RingProtocol.LUCK_RING -> LuckRingProtocol.buildFrame(cmd, payload)
         RingProtocol.OUDMON -> codec.encode(cmd, payload)
     }
 
-    /** Refresh battery level for any supported protocol (0x03 on Oudmon, 0x2A19 on JRing, CH11 0x03 on Samsung). */
+    private suspend fun writeProtocolFrame(frame: Frame): Boolean {
+        if (activeProtocol == RingProtocol.LUCK_RING && frame.bytes.size > LuckRingProtocol.FRAME_LEN) {
+            var offset = 0
+            while (offset < frame.bytes.size) {
+                val end = minOf(offset + LuckRingProtocol.FRAME_LEN, frame.bytes.size)
+                if (!transport.write(Frame(frame.bytes.copyOfRange(offset, end)))) return false
+                offset = end
+            }
+            return true
+        }
+        return transport.write(frame)
+    }
+
+    /** Refresh battery level for any supported protocol (0x03 on Oudmon/LuckRing, 0x2A19 on JRing, CH11 0x03 on Samsung). */
     suspend fun refreshBattery(): Int? {
         if (!transport.isConnected) return null
         return when (activeProtocol) {
@@ -210,6 +251,15 @@ class RingCommandClient @Inject constructor(
             }
             RingProtocol.SAMSUNG -> {
                 transport.write(SamsungRingProtocol.buildBatterySyncFrame())
+                _batteryLevel.value.takeIf { it in 0..100 }
+            }
+            RingProtocol.LUCK_RING -> {
+                val stdPct = transport.readStandardBatteryLevel()
+                if (stdPct != null) {
+                    _batteryLevel.value = stdPct
+                    return stdPct
+                }
+                request(LuckRingProtocol.DATA_TYPE_BATTERY_INFO, timeoutMs = 800L)
                 _batteryLevel.value.takeIf { it in 0..100 }
             }
             RingProtocol.OUDMON -> {
@@ -224,7 +274,7 @@ class RingCommandClient @Inject constructor(
         if (!transport.isConnected) return false
         AroDbg.d("send 0x${cmd.toString(16)} payload=${payload?.size ?: 0}B protocol=$activeProtocol")
         return withTimeoutOrNull(timeoutMs) {
-            transport.write(encodeFrame(cmd, payload))
+            writeProtocolFrame(encodeFrame(cmd, payload))
         } == true
     }
 
@@ -236,7 +286,7 @@ class RingCommandClient @Inject constructor(
         AroDbg.d("request 0x${cmd.toString(16)} payload=${payload?.size ?: 0}B timeout=${timeoutMs}ms")
         val channel = register(cmd)
         try {
-            val written = withTimeoutOrNull(timeoutMs) { transport.write(encodeFrame(cmd, payload)) } ?: return null
+            val written = withTimeoutOrNull(timeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return null
             if (!written) {
                 AroDbg.d("request 0x${cmd.toString(16)} write failed")
                 return null
@@ -264,7 +314,7 @@ class RingCommandClient @Inject constructor(
         val channel = register(cmd)
         val out = mutableListOf<ParsedFrame>()
         try {
-            val written = withTimeoutOrNull(timeoutMs) { transport.write(encodeFrame(cmd, payload)) } ?: return emptyList()
+            val written = withTimeoutOrNull(timeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return emptyList()
             if (!written) return emptyList()
             while (out.size < maxPackets) {
                 val next = withTimeoutOrNull(timeoutMs) {
@@ -331,6 +381,74 @@ class RingCommandClient @Inject constructor(
         }
         val list = synchronized(lock) { waiters[parsed.cmd]?.toList() } ?: return
         for (channel in list) channel.trySend(parsed)
+    }
+
+    private fun routeLuckRing(pkt: LuckRingProtocol.K6Packet) {
+        val nowMs = System.currentTimeMillis()
+        val todayDay = nowMs / 86_400_000L
+        val batch = LuckRingProtocol.parsePacket(
+            profileId = 0L,
+            todayEpochDay = todayDay,
+            nowEpochMs = nowMs,
+            dataType = pkt.dataType,
+            payload = pkt.payload,
+        )
+        batch.battery?.let { bat ->
+            _batteryLevel.value = bat.level
+        }
+        batch.livePulse?.takeIf { it in 30..240 }?.let { bpm ->
+            _realTimeHeartRate.value = bpm
+            _liveMeasurements.tryEmit(
+                RingPayloads.LiveMeasurementPacket(
+                    type = 0, // matches both HR and calibrated PPG BP live measurements
+                    errCode = 0,
+                    value = bpm,
+                ),
+            )
+        }
+        if (batch.liveSbp != null && batch.liveDbp != null && batch.liveSbp > 0 && batch.liveDbp > 0) {
+            _liveMeasurements.tryEmit(
+                RingPayloads.LiveMeasurementPacket(
+                    type = RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE,
+                    errCode = 0,
+                    value = batch.livePulse ?: _realTimeHeartRate.value,
+                    sbp = batch.liveSbp,
+                    dbp = batch.liveDbp,
+                ),
+            )
+        }
+        batch.liveSpo2?.takeIf { it in 50..100 }?.let { spo2 ->
+            _liveMeasurements.tryEmit(
+                RingPayloads.LiveMeasurementPacket(
+                    type = RingPayloads.MEASURE_TYPE_SPO2,
+                    errCode = 0,
+                    value = spo2,
+                ),
+            )
+        }
+        batch.liveTempCelsius?.let { celsius ->
+            _liveTemperatures.tryEmit(
+                JRingProtocol.TemperatureReading(
+                    surfaceCelsius = celsius.toDouble(),
+                    bodyCelsius = celsius.toDouble(),
+                ),
+            )
+        }
+        _luckHealthPackets.tryEmit(pkt)
+
+        val outerParsed = ParsedFrame(cmd = pkt.dataType, error = false, payload = pkt.payload)
+        val outerWaiters = synchronized(lock) { waiters[pkt.dataType]?.toList() }.orEmpty()
+        for (channel in outerWaiters) channel.trySend(outerParsed)
+
+        if (pkt.dataType == LuckRingProtocol.DATA_TYPE_DEV_SYNC ||
+            pkt.dataType == LuckRingProtocol.DATA_TYPE_APP_SYNC
+        ) {
+            for ((innerType, innerData) in LuckRingProtocol.parseMixInfoProperties(pkt.payload)) {
+                val innerParsed = ParsedFrame(cmd = innerType, error = false, payload = innerData)
+                val innerWaiters = synchronized(lock) { waiters[innerType]?.toList() }.orEmpty()
+                for (channel in innerWaiters) channel.trySend(innerParsed)
+            }
+        }
     }
 
     private fun routeSamsung(raw: ByteArray) {
