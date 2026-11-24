@@ -445,7 +445,6 @@ class RingBleTransport @Inject constructor(
                 } ?: chars.firstOrNull { it !== nChar }
                 secWrite = null
                 secNotify = null
-                runCatching { g.requestMtu(LuckRingProtocol.REQUIRED_MTU) }
             } else {
                 detectedProtocol = RingProtocol.OUDMON
                 wChar = null

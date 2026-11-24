@@ -392,7 +392,7 @@ class HomeViewModel @Inject constructor(
                     )
                 }
             }
-            val reading = withTimeoutOrNull(10_000L) {
+            val reading = withTimeoutOrNull(25_000L) {
                 command.liveTemperatures.first()
             }
             when (command.activeProtocol) {
@@ -537,8 +537,11 @@ class HomeViewModel @Inject constructor(
                 },
             )
 
-            // Push user calibration baseline to the ring before starting BP measurement.
-            if (currentProfile != null && type == RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE) {
+            // Push user calibration baseline to Oudmon rings before starting BP measurement.
+            if (currentProfile != null &&
+                type == RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE &&
+                command.activeProtocol == com.kschulz.aro.data.ble.RingProtocol.OUDMON
+            ) {
                 pushProfileSettingsToRing(currentProfile)
             }
 

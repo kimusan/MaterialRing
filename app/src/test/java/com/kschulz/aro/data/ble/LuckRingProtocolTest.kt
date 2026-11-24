@@ -286,4 +286,30 @@ class LuckRingProtocolTest {
         assertEquals(68, batch.heartRates[0].bpm)
         assertEquals(68, batch.livePulse)
     }
+
+    @Test
+    fun `PacketReassembler accepts L17 ring notifications with devType 0xFF and echoes devType in ACK`() {
+        // Real L17 frame captured from logcat: 00 FF 00 04 21 03 00 00 02 00 5B 00 00 00 00 19 00 00 00 00
+        val raw = byteArrayOf(
+            0x00, 0xFF.toByte(), 0x00, 0x04, 0x21, 0x03, 0x00, 0x00, 0x02, 0x00,
+            0x5B, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00,
+        )
+        val reassembler = LuckRingProtocol.PacketReassembler()
+        val packets = reassembler.onChunk(raw)
+
+        assertEquals(1, packets.size)
+        val pkt = packets.first()
+        assertEquals(0xFF, pkt.devType)
+        assertEquals(LuckRingProtocol.CMD_TYPE_SEND, pkt.cmd)
+        assertEquals(LuckRingProtocol.DATA_TYPE_BATTERY_INFO, pkt.dataType)
+        assertEquals(4, pkt.n)
+        assertArrayEquals(byteArrayOf(0x5B, 0x00), pkt.payload)
+        assertEquals(0xFF, reassembler.lastSeenDevType)
+
+        val ack = LuckRingProtocol.buildAckFrame(pkt.dataType, pkt.n, pkt.devType).bytes
+        assertEquals(0xFF.toByte(), ack[1])
+        assertEquals(4.toByte(), ack[3])
+        assertEquals(LuckRingProtocol.CMD_TYPE_ACK.toByte(), ack[4])
+        assertEquals(LuckRingProtocol.DATA_TYPE_BATTERY_INFO.toByte(), ack[5])
+    }
 }

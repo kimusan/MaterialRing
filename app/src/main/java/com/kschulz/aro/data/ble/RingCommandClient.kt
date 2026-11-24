@@ -148,12 +148,12 @@ class RingCommandClient @Inject constructor(
                     for (pkt in packets) {
                         AroDbg.d(
                             "luck rx cmd=${pkt.cmd} dataType=${pkt.dataType} (0x${pkt.dataType.toString(16)}) " +
-                                "n=${pkt.n} len=${pkt.payload.size}B ${AroDbg.hex(pkt.payload)}",
+                                "n=${pkt.n} devType=0x${pkt.devType.toString(16)} len=${pkt.payload.size}B ${AroDbg.hex(pkt.payload)}",
                         )
                         if (pkt.cmd != LuckRingProtocol.CMD_TYPE_ACK &&
                             pkt.dataType != LuckRingProtocol.DATA_TYPE_MOTION_DATA
                         ) {
-                            val ack = LuckRingProtocol.buildAckFrame(pkt.dataType, pkt.n)
+                            val ack = LuckRingProtocol.buildAckFrame(pkt.dataType, pkt.n, pkt.devType)
                             scope.launch { transport.write(ack) }
                         }
                         routeLuckRing(pkt)
@@ -223,7 +223,7 @@ class RingCommandClient @Inject constructor(
     private fun encodeFrame(cmd: Int, payload: ByteArray?): Frame = when (activeProtocol) {
         RingProtocol.JRING -> JRingProtocol.buildFrame(cmd, payload)
         RingProtocol.SAMSUNG -> SamsungRingProtocol.buildFrameFromCommandKey(cmd, payload)
-        RingProtocol.LUCK_RING -> LuckRingProtocol.buildFrame(cmd, payload)
+        RingProtocol.LUCK_RING -> LuckRingProtocol.buildFrame(cmd, payload, devType = luckReassembler.lastSeenDevType)
         RingProtocol.OUDMON -> codec.encode(cmd, payload)
     }
 
@@ -259,6 +259,7 @@ class RingCommandClient @Inject constructor(
                     _batteryLevel.value = stdPct
                     return stdPct
                 }
+                _batteryLevel.value.takeIf { it in 0..100 }?.let { return it }
                 request(LuckRingProtocol.DATA_TYPE_BATTERY_INFO, timeoutMs = 800L)
                 _batteryLevel.value.takeIf { it in 0..100 }
             }
@@ -270,7 +271,7 @@ class RingCommandClient @Inject constructor(
     }
 
     /** Write a command frame without waiting for a correlated response packet. */
-    suspend fun send(cmd: Int, payload: ByteArray? = null, timeoutMs: Long = 3_000L): Boolean {
+    suspend fun send(cmd: Int, payload: ByteArray? = null, timeoutMs: Long = 5_000L): Boolean {
         if (!transport.isConnected) return false
         AroDbg.d("send 0x${cmd.toString(16)} payload=${payload?.size ?: 0}B protocol=$activeProtocol")
         return withTimeoutOrNull(timeoutMs) {
@@ -286,7 +287,8 @@ class RingCommandClient @Inject constructor(
         AroDbg.d("request 0x${cmd.toString(16)} payload=${payload?.size ?: 0}B timeout=${timeoutMs}ms")
         val channel = register(cmd)
         try {
-            val written = withTimeoutOrNull(timeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return null
+            val writeTimeoutMs = maxOf(timeoutMs, 5_000L)
+            val written = withTimeoutOrNull(writeTimeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return null
             if (!written) {
                 AroDbg.d("request 0x${cmd.toString(16)} write failed")
                 return null
@@ -314,7 +316,8 @@ class RingCommandClient @Inject constructor(
         val channel = register(cmd)
         val out = mutableListOf<ParsedFrame>()
         try {
-            val written = withTimeoutOrNull(timeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return emptyList()
+            val writeTimeoutMs = maxOf(timeoutMs, 5_000L)
+            val written = withTimeoutOrNull(writeTimeoutMs) { writeProtocolFrame(encodeFrame(cmd, payload)) } ?: return emptyList()
             if (!written) return emptyList()
             while (out.size < maxPackets) {
                 val next = withTimeoutOrNull(timeoutMs) {
@@ -322,6 +325,9 @@ class RingCommandClient @Inject constructor(
                 }
                 if (next == null) {
                     AroDbg.d("collectUntil 0x${cmd.toString(16)} TIMEOUT/closed after ${out.size} packets")
+                    break
+                }
+                if (activeProtocol == RingProtocol.LUCK_RING && next.error) {
                     break
                 }
                 out.add(next)
@@ -384,6 +390,34 @@ class RingCommandClient @Inject constructor(
     }
 
     private fun routeLuckRing(pkt: LuckRingProtocol.K6Packet) {
+        if (pkt.cmd == LuckRingProtocol.CMD_TYPE_ACK) {
+            val ackCode = pkt.payload.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+            val ackFrame = ParsedFrame(
+                cmd = pkt.dataType,
+                error = ackCode != LuckRingProtocol.ACK_TYPE_SUCCESS,
+                payload = pkt.payload,
+            )
+            val ackWaiters = synchronized(lock) { waiters[pkt.dataType]?.toList() }.orEmpty()
+            for (channel in ackWaiters) channel.trySend(ackFrame)
+            return
+        }
+
+        if (pkt.dataType == LuckRingProtocol.DATA_TYPE_HR_CONTROL && pkt.payload.isNotEmpty()) {
+            val controlState = pkt.payload[0].toInt() and 0x0F
+            if (controlState == 0) {
+                // Ring reported off-finger / hands-off abort during optical measurement
+                _wearingState.value = false
+                _liveMeasurements.tryEmit(
+                    RingPayloads.LiveMeasurementPacket(
+                        type = 0,
+                        errCode = 1,
+                        value = 0,
+                    ),
+                )
+            }
+            return
+        }
+
         val nowMs = System.currentTimeMillis()
         val todayDay = nowMs / 86_400_000L
         val batch = LuckRingProtocol.parsePacket(
@@ -397,6 +431,7 @@ class RingCommandClient @Inject constructor(
             _batteryLevel.value = bat.level
         }
         batch.livePulse?.takeIf { it in 30..240 }?.let { bpm ->
+            _wearingState.value = true
             _realTimeHeartRate.value = bpm
             _liveMeasurements.tryEmit(
                 RingPayloads.LiveMeasurementPacket(
@@ -407,6 +442,7 @@ class RingCommandClient @Inject constructor(
             )
         }
         if (batch.liveSbp != null && batch.liveDbp != null && batch.liveSbp > 0 && batch.liveDbp > 0) {
+            _wearingState.value = true
             _liveMeasurements.tryEmit(
                 RingPayloads.LiveMeasurementPacket(
                     type = RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE,
@@ -418,6 +454,7 @@ class RingCommandClient @Inject constructor(
             )
         }
         batch.liveSpo2?.takeIf { it in 50..100 }?.let { spo2 ->
+            _wearingState.value = true
             _liveMeasurements.tryEmit(
                 RingPayloads.LiveMeasurementPacket(
                     type = RingPayloads.MEASURE_TYPE_SPO2,

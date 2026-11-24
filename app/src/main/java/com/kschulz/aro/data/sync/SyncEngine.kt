@@ -418,33 +418,12 @@ class SyncEngine @Inject constructor(
         val luck = com.kschulz.aro.data.ble.LuckRingProtocol
         val tzOffsetMs = java.util.TimeZone.getDefault().getOffset(nowMs)
 
-        // 1. Send pair finish (120) and time sync (104).
-        command.request(
-            cmd = luck.DATA_TYPE_PAIR_FINISH,
-            payload = luck.buildPairFinishPayload(),
-            timeoutMs = 400L,
-        )
-        command.request(
-            cmd = luck.DATA_TYPE_TIME,
-            payload = luck.buildTimeSyncPayload(nowMs, tzOffsetMs),
-            timeoutMs = 400L,
-        )
+        // 1. Apply continuous monitoring schedule (DATA_TYPE_HEART_AUTO_SWITCH = 128).
+        applyMonitoringIntervals(hrIntervalMinutes, bpIntervalMinutes, spo2IntervalMinutes)
 
-        // 2. Apply user profile, goals, and continuous monitoring schedule (128).
-        if (profile != null) {
-            syncProfileSettings(
-                profile = profile,
-                time = time,
-                hrIntervalMinutes = hrIntervalMinutes,
-                bpIntervalMinutes = bpIntervalMinutes,
-                spo2IntervalMinutes = spo2IntervalMinutes,
-            )
-        } else {
-            applyMonitoringIntervals(hrIntervalMinutes, bpIntervalMinutes, spo2IntervalMinutes)
-        }
-
-        // 3. Send composite App Sync (110, K6_MixInfoStruct with Property 124 [01 FF FF 00 00]),
-        // which triggers the ring to push its cached health records.
+        // 2. Send composite App Sync (110, K6_MixInfoStruct with USERINFO 102, TIME 104,
+        // GET_DEV_DATA 124 [01 FF FF 00 00], LANGUAGE 103, SET_DATA_SWITCH 109, SET_TARGET 111,
+        // and PAIR_FINISH 120), which triggers the ring to push its cached health records.
         val appSyncPayload = luck.buildAppSyncPayload(
             epochMs = nowMs,
             tzOffsetMs = tzOffsetMs,
@@ -456,37 +435,10 @@ class SyncEngine @Inject constructor(
         command.request(
             cmd = luck.DATA_TYPE_APP_SYNC,
             payload = appSyncPayload,
-            timeoutMs = 800L,
-        )?.let { rsp ->
+            timeoutMs = 1_500L,
+        )?.takeIf { !it.error }?.let { rsp ->
             val batch = luck.parsePacket(profileId, today, nowMs, rsp.cmd, rsp.payload)
             merged = with(luck) { merged.mergeWith(batch) }
-        }
-
-        // 4. Request Dev Sync (9), Sport Sync (4), Sleep Sync (6), and history data types.
-        val queryTypes = listOf(
-            luck.DATA_TYPE_DEV_SYNC,
-            luck.DATA_TYPE_REAL_SPORT,
-            luck.DATA_TYPE_HISTORY_SPORT,
-            luck.DATA_TYPE_SLEEP,
-            luck.DATA_TYPE_REAL_HEART,
-            luck.DATA_TYPE_HISTORY_HEART,
-            luck.DATA_TYPE_HISTORY_BP,
-            luck.DATA_TYPE_HISTORY_O2,
-            luck.DATA_TYPE_HISTORY_HRV,
-            luck.DATA_TYPE_HISTORY_TEMP,
-        )
-        for (dt in queryTypes) {
-            val frames = command.collectUntil(
-                cmd = dt,
-                payload = null,
-                shouldStop = { true },
-                maxPackets = 4,
-                timeoutMs = 450L,
-            )
-            for (frame in frames) {
-                val batch = luck.parsePacket(profileId, today, nowMs, dt, frame.payload)
-                merged = with(luck) { merged.mergeWith(batch) }
-            }
         }
 
         var stepsCount = 0

@@ -101,6 +101,7 @@ object LuckRingProtocol {
         val dataType: Int,
         val n: Int,
         val payload: ByteArray,
+        val devType: Int = DEV_TYPE_K6,
     )
 
     data class BatteryInfo(
@@ -133,6 +134,7 @@ object LuckRingProtocol {
         dataType: Int,
         payload: ByteArray? = null,
         n: Int = if (payload == null || payload.isEmpty()) 0 else 1,
+        devType: Int = DEV_TYPE_K6,
     ): List<Frame> {
         val data = payload ?: ByteArray(0)
         val dataLen = data.size
@@ -145,7 +147,7 @@ object LuckRingProtocol {
 
         val header = ByteArray(FRAME_LEN)
         header[0] = 0x00
-        header[1] = DEV_TYPE_K6.toByte()
+        header[1] = (devType and 0xFF).toByte()
         header[2] = (contPages and 0xFF).toByte()
         header[3] = (n and 0xFF).toByte()
         header[4] = (cmd and 0xFF).toByte()
@@ -179,11 +181,11 @@ object LuckRingProtocol {
      * Uses [CMD_TYPE_REQUEST] (`3`) when [payload] is null or empty, and [CMD_TYPE_SEND] (`1`)
      * when [payload] is non-empty.
      */
-    fun buildFrame(dataType: Int, payload: ByteArray? = null): Frame {
+    fun buildFrame(dataType: Int, payload: ByteArray? = null, devType: Int = DEV_TYPE_K6): Frame {
         val hasPayload = payload != null && payload.isNotEmpty()
         val cmd = if (hasPayload) CMD_TYPE_SEND else CMD_TYPE_REQUEST
         val n = if (hasPayload) 1 else 0
-        val pages = encodeFrames(cmd = cmd, dataType = dataType, payload = payload, n = n)
+        val pages = encodeFrames(cmd = cmd, dataType = dataType, payload = payload, n = n, devType = devType)
         if (pages.size == 1) return pages[0]
         val combined = ByteArray(pages.size * FRAME_LEN)
         pages.forEachIndexed { idx, frame ->
@@ -195,12 +197,13 @@ object LuckRingProtocol {
     /**
      * Builds the 20-byte app-to-ring `CMD_TYPE_ACK` (`4`) frame sent after receiving a complete packet.
      */
-    fun buildAckFrame(dataType: Int, n: Int = 1): Frame =
+    fun buildAckFrame(dataType: Int, n: Int = 1, devType: Int = DEV_TYPE_K6): Frame =
         encodeFrames(
             cmd = CMD_TYPE_ACK,
             dataType = dataType,
             payload = byteArrayOf(ACK_TYPE_SUCCESS.toByte()),
             n = n,
+            devType = devType,
         ).first()
 
     /**
@@ -212,16 +215,22 @@ object LuckRingProtocol {
         private var currentCmd = 0
         private var currentDataType = 0
         private var currentN = 0
+        private var currentDevType = DEV_TYPE_K6
         private var expectedTotalPages = 0
         private var expectedLen = 0
         private var buffer: ByteArray? = null
         private var lastPageIndex = 0
+
+        @Volatile
+        var lastSeenDevType: Int = DEV_TYPE_K6
+            private set
 
         @Synchronized
         fun reset() {
             currentCmd = 0
             currentDataType = 0
             currentN = 0
+            currentDevType = DEV_TYPE_K6
             expectedTotalPages = 0
             expectedLen = 0
             buffer = null
@@ -232,7 +241,7 @@ object LuckRingProtocol {
         fun onChunk(raw: ByteArray): List<K6Packet> {
             if (raw.isEmpty()) return emptyList()
             // If multiple 20-byte CEProtocolB frames were coalesced into one notification, split them
-            if (raw.size > FRAME_LEN && raw.size % FRAME_LEN == 0 && (raw[0].toInt() and 0xFF) == 0 && (raw[1].toInt() and 0xFF) == DEV_TYPE_K6) {
+            if (raw.size > FRAME_LEN && raw.size % FRAME_LEN == 0 && (raw[0].toInt() and 0xFF) == 0) {
                 val results = mutableListOf<K6Packet>()
                 var offset = 0
                 while (offset < raw.size) {
@@ -249,7 +258,9 @@ object LuckRingProtocol {
             if (pageIndex == 0) {
                 if (raw.size < HEADER_LEN) return emptyList()
                 val devType = raw[1].toInt() and 0xFF
-                if (devType != DEV_TYPE_K6) return emptyList()
+                if (devType != 0) {
+                    lastSeenDevType = devType
+                }
                 val totalPages = raw[2].toInt() and 0xFF
                 val n = raw[3].toInt() and 0xFF
                 val cmd = raw[4].toInt() and 0x0F
@@ -267,7 +278,15 @@ object LuckRingProtocol {
                         System.arraycopy(raw, HEADER_LEN, payload, 0, copyLen)
                     }
                     reset()
-                    return listOf(K6Packet(cmd = cmd, dataType = dataType, n = n, payload = payload))
+                    return listOf(
+                        K6Packet(
+                            cmd = cmd,
+                            dataType = dataType,
+                            n = n,
+                            payload = payload,
+                            devType = if (devType != 0) devType else DEV_TYPE_K6,
+                        ),
+                    )
                 }
                 val buf = ByteArray(dataLen)
                 val copyLen = minOf(HEADER_DATA_LEN, minOf(dataLen, availableInFirst))
@@ -277,6 +296,7 @@ object LuckRingProtocol {
                 currentCmd = cmd
                 currentDataType = dataType
                 currentN = n
+                currentDevType = if (devType != 0) devType else DEV_TYPE_K6
                 expectedTotalPages = totalPages
                 expectedLen = dataLen
                 buffer = buf
@@ -302,6 +322,7 @@ object LuckRingProtocol {
                         dataType = currentDataType,
                         n = currentN,
                         payload = buf,
+                        devType = currentDevType,
                     )
                     reset()
                     return listOf(completed)
@@ -438,9 +459,9 @@ object LuckRingProtocol {
     }
 
     /**
-     * Builds the `DATA_TYPE_APP_SYNC = 110` (`0x6E`) composite sync payload (`K6SendDataManager.sendSynDevData`),
-     * bundling time sync (`104`), language (`103`), foreground data switch (`109`), device data request
-     * (`124`: `[0x01, 0xFF, 0xFF, 0x00, 0x00]`), and optional user profile (`102`) + goals (`111`).
+     * Builds the `DATA_TYPE_APP_SYNC = 110` (`0x6E`) composite sync payload (`K6SendDataManager.sendAynInfoDetail`),
+     * bundling user profile (`102`), time sync (`104`), device data request (`124`: `[0x01, 0xFF, 0xFF, 0x00, 0x00]`),
+     * language (`103`), foreground data switch (`109`), goals (`111`), and pair finish (`120`: `[0x01, 0x00]`).
      */
     fun buildAppSyncPayload(
         epochMs: Long,
@@ -459,9 +480,9 @@ object LuckRingProtocol {
             )
         }
         props += DATA_TYPE_TIME to buildTimeSyncPayload(epochMs, tzOffsetMs)
+        props += DATA_TYPE_GET_DEV_DATA to byteArrayOf(0x01, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00)
         props += DATA_TYPE_LANGUAGE_SETTING to byteArrayOf(0x01) // English
         props += DATA_TYPE_SET_DATA_SWITCH to byteArrayOf(0x01)  // App in foreground
-        props += DATA_TYPE_GET_DEV_DATA to byteArrayOf(0x01, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00)
         if (profile != null) {
             props += DATA_TYPE_SET_TARGET to buildGoalPayload(
                 goalSteps = profile.goalSteps,
@@ -470,6 +491,7 @@ object LuckRingProtocol {
                 goalSleepMinutes = profile.goalSleepMinutes,
             )
         }
+        props += DATA_TYPE_PAIR_FINISH to buildPairFinishPayload(1)
         return buildMixInfoPayload(props)
     }
 
