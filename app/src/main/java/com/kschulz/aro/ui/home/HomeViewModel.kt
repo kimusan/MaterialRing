@@ -307,9 +307,19 @@ class HomeViewModel @Inject constructor(
         // Ingest unsolicited or pushed Luck Ring / L17 K6 health notifications in real time.
         viewModelScope.launch {
             command.luckHealthPackets.collect { pkt ->
+                val luck = com.kschulz.aro.data.ble.LuckRingProtocol
+                if (_measurement.value.active &&
+                    (pkt.dataType == luck.DATA_TYPE_REAL_HEART ||
+                        pkt.dataType == luck.DATA_TYPE_REAL_HR ||
+                        pkt.dataType == luck.DATA_TYPE_REAL_O2 ||
+                        pkt.dataType == luck.DATA_TYPE_REAL_BP)
+                ) {
+                    // Live stream packets are aggregated and persisted when the manual measurement finishes.
+                    return@collect
+                }
                 val profileId = settings.observeActiveProfileId().first()
                 if (profileId == SettingsRepository.NO_PROFILE) return@collect
-                val batch = com.kschulz.aro.data.ble.LuckRingProtocol.parsePacket(
+                val batch = luck.parsePacket(
                     profileId = profileId,
                     todayEpochDay = time.todayEpochDay(),
                     nowEpochMs = time.nowMillis(),
@@ -541,8 +551,6 @@ class HomeViewModel @Inject constructor(
             com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
                 val luck = com.kschulz.aro.data.ble.LuckRingProtocol
                 when (type) {
-                    RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE ->
-                        command.send(luck.DATA_TYPE_REAL_BP, luck.buildRealBpPayload(enable = false, sbp = value1, dbp = value2))
                     RingPayloads.MEASURE_TYPE_SPO2 ->
                         command.send(luck.DATA_TYPE_REAL_O2, luck.buildRealSpo2Payload(enable = false, spo2 = value1))
                     else ->
@@ -707,11 +715,13 @@ class HomeViewModel @Inject constructor(
                 com.kschulz.aro.data.ble.RingProtocol.LUCK_RING -> {
                     val luck = com.kschulz.aro.data.ble.LuckRingProtocol
                     when (type) {
-                        RingPayloads.MEASURE_TYPE_BLOOD_PRESSURE ->
-                            command.send(luck.DATA_TYPE_REAL_BP, luck.buildRealBpPayload(enable = true))
                         RingPayloads.MEASURE_TYPE_SPO2 ->
                             command.send(luck.DATA_TYPE_REAL_O2, luck.buildRealSpo2Payload(enable = true))
                         else ->
+                            // L17 / Luck Ring firmware does not have a dedicated on-ring BP optical
+                            // mode (0x12 is ACKed as a no-op with LEDs off); use DATA_TYPE_REAL_HR (0x18)
+                            // to activate the green optical PPG sensor and derive calibrated BP from the
+                            // live pulse stream (0x07).
                             command.send(luck.DATA_TYPE_REAL_HR, luck.buildRealHrPayload(enable = true))
                     }
                 }
