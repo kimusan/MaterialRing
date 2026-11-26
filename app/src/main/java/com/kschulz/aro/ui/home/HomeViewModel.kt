@@ -161,6 +161,18 @@ class HomeViewModel @Inject constructor(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /** All sleep periods (including naps/split sleep) on the most recent local day that has sleep data. */
+    val latestDaySleepSessions: StateFlow<List<SleepSession>> =
+        homeRingMacFilter
+            .flatMapLatest { mac ->
+                val lookbackStartMs = time.dayStartEpochMs(todayEpochDay - 14)
+                health.observeSleepSessionsSince(lookbackStartMs, mac)
+                    .map { sessions ->
+                        latestDaySleepGroup(sessions, java.time.ZoneId.systemDefault())
+                    }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val bodyBattery: StateFlow<List<BodyBatteryPoint>> =
         homeRingMacFilter
             .flatMapLatest { mac ->
@@ -968,5 +980,21 @@ class HomeViewModel @Inject constructor(
         const val DEFAULT_PROFILE_NAME = "Me"
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val MEASURE_DURATION_SECONDS = 30
+
+        /**
+         * Returns all sleep sessions belonging to the most recent local calendar day (by `endEpoch`)
+         * sorted chronologically by `startEpoch`.
+         */
+        fun latestDaySleepGroup(
+            sessions: List<SleepSession>,
+            zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+        ): List<SleepSession> {
+            if (sessions.isEmpty()) return emptyList()
+            val byDay = sessions.groupBy { s ->
+                java.time.Instant.ofEpochMilli(s.endEpoch).atZone(zone).toLocalDate().toEpochDay()
+            }
+            val latestDay = byDay.keys.maxOrNull() ?: return emptyList()
+            return byDay[latestDay].orEmpty().sortedBy { it.startEpoch }
+        }
     }
 }

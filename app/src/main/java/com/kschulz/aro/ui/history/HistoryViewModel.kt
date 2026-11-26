@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -161,16 +162,21 @@ class HistoryViewModel @Inject constructor(
 
     val sleep: StateFlow<List<SleepSession>> = queryFlow
         .flatMapLatest { q ->
-            // Include the prior evening (6h before local midnight) so nights crossing midnight are captured.
-            val startMs = time.dayStartEpochMs(q.fromDay) - 6 * 3_600_000L
-            val endMs = time.dayStartEpochMs(q.toDay + 1)
-            health.observeSleepSessions(startMs, endMs, q.ringMac)
+            // Include up to 12h before local midnight so evening sleep crossing midnight is captured,
+            // then keep only sessions whose wake/end timestamp belongs to [fromDay, toDay].
+            val windowStartMs = time.dayStartEpochMs(q.fromDay)
+            val windowEndMs = time.dayStartEpochMs(q.toDay + 1)
+            val queryStartMs = windowStartMs - 12 * 3_600_000L
+            health.observeSleepSessions(queryStartMs, windowEndMs, q.ringMac)
+                .map { sessions ->
+                    sessions.filter { it.endEpoch in windowStartMs until windowEndMs }
+                }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val sleepSegments: StateFlow<List<SleepSegment>> = queryFlow
         .flatMapLatest { q ->
-            val startMs = time.dayStartEpochMs(q.fromDay) - 6 * 3_600_000L
+            val startMs = time.dayStartEpochMs(q.fromDay) - 12 * 3_600_000L
             val endMs = time.dayStartEpochMs(q.toDay + 1)
             health.observeSleepSegmentsBetween(startMs, endMs, q.ringMac)
         }

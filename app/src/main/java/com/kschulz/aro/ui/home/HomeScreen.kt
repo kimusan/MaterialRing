@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bloodtype
@@ -86,6 +88,7 @@ fun HomeScreen(
     val stress by viewModel.latestStress.collectAsStateWithLifecycle()
     val featureSupport by viewModel.featureSupport.collectAsStateWithLifecycle()
     val sleep by viewModel.latestSleep.collectAsStateWithLifecycle()
+    val latestDaySleepSessions by viewModel.latestDaySleepSessions.collectAsStateWithLifecycle()
     val batteryPoints by viewModel.bodyBattery.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val allProfiles by viewModel.allProfiles.collectAsStateWithLifecycle()
@@ -475,19 +478,89 @@ fun HomeScreen(
                     onInfo = { infoTopic = MetricInfoTopic.ACTIVITY },
                     onClick = { onOpenHistory(com.kschulz.aro.ui.history.HistoryMetric.STEPS) },
                 )
+                val displaySleepSessions = if (latestDaySleepSessions.isNotEmpty()) {
+                    latestDaySleepSessions
+                } else {
+                    listOfNotNull(sleep)
+                }
+                // cursor 0 = daily total across all periods; 1..N = individual sleep periods
+                var sleepCursor by remember(displaySleepSessions) { androidx.compose.runtime.mutableIntStateOf(0) }
+                val safeSleepCursor = sleepCursor.coerceIn(0, displaySleepSessions.size)
+                val focusedPeriod = if (safeSleepCursor > 0) displaySleepSessions[safeSleepCursor - 1] else null
+                val totalSleepMin = displaySleepSessions.sumOf { sleepDurationMin(it) }
+                val tileTitle = when {
+                    displaySleepSessions.size <= 1 -> "Last night"
+                    focusedPeriod != null -> "Sleep (${safeSleepCursor}/${displaySleepSessions.size})"
+                    else -> "Sleep (${displaySleepSessions.size} periods)"
+                }
+                val tileValue = when {
+                    !featureSupport.sleep -> "Unavailable"
+                    displaySleepSessions.isEmpty() -> "No data"
+                    focusedPeriod != null -> {
+                        val min = sleepDurationMin(focusedPeriod)
+                        "${min / 60}h ${min % 60}m"
+                    }
+                    else -> "${totalSleepMin / 60}h ${totalSleepMin % 60}m"
+                }
+                val tileSubtitle = when {
+                    focusedPeriod != null ->
+                        "${formatSleepTime(focusedPeriod.startEpoch)}–${formatSleepTime(focusedPeriod.endEpoch)}" +
+                            (if (focusedPeriod.isNap) " • Nap" else "")
+                    displaySleepSessions.size > 1 ->
+                        "Total" + (activeProfile?.let { " • Goal ${it.goalSleepMinutes / 60}h" } ?: "")
+                    else -> activeProfile?.let { "Goal ${it.goalSleepMinutes / 60}h" }
+                }
                 MetricTile(
                     modifier = Modifier.weight(1f),
                     icon = Icons.Filled.Bedtime,
-                    title = "Last night",
-                    value = sleep?.let {
-                        val min = sleepDurationMin(it)
-                        "${min / 60}h ${min % 60}m"
-                    } ?: if (!featureSupport.sleep) "Unavailable" else "No data",
-                    subtitle = activeProfile?.let { "Goal ${it.goalSleepMinutes / 60}h" },
+                    title = tileTitle,
+                    value = tileValue,
+                    subtitle = tileSubtitle,
                     available = featureSupport.sleep,
                     unavailableNote = unavailableForRing,
                     onInfo = { infoTopic = MetricInfoTopic.SLEEP },
                     onClick = { onOpenHistory(com.kschulz.aro.ui.history.HistoryMetric.SLEEP) },
+                    footer = if (displaySleepSessions.size > 1) {
+                        {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                androidx.compose.material3.IconButton(
+                                    onClick = {
+                                        sleepCursor = if (safeSleepCursor <= 0) displaySleepSessions.size else safeSleepCursor - 1
+                                    },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                        contentDescription = "Previous sleep period",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (safeSleepCursor == 0) "All" else "${safeSleepCursor}/${displaySleepSessions.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                androidx.compose.material3.IconButton(
+                                    onClick = {
+                                        sleepCursor = if (safeSleepCursor >= displaySleepSessions.size) 0 else safeSleepCursor + 1
+                                    },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                        contentDescription = "Next sleep period",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
 
@@ -778,6 +851,16 @@ private fun bpCategoryLabel(sbp: Int, dbp: Int): String = when {
 private fun sleepDurationMin(s: SleepSession): Int =
     ((s.endEpoch - s.startEpoch) / 60_000L).toInt()
 
+private val HomeTimeFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm", java.util.Locale.US)
+
+private fun formatSleepTime(epochMs: Long): String =
+    runCatching {
+        java.time.Instant.ofEpochMilli(epochMs)
+            .atZone(java.time.ZoneId.systemDefault())
+            .toLocalTime()
+            .format(HomeTimeFmt)
+    }.getOrDefault("")
+
 @Composable
 private fun InfoBadgeButton(
     onClick: () -> Unit,
@@ -810,6 +893,7 @@ private fun MetricTile(
     onAction: (() -> Unit)? = null,
     onInfo: (() -> Unit)? = null,
     onClick: () -> Unit = {},
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val contentAlpha = if (available) 1f else 0.55f
     val cardColors = if (available) {
@@ -879,6 +963,7 @@ private fun MetricTile(
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (available) 1f else 0.75f),
                 )
             }
+            footer?.invoke()
         }
     }
 }

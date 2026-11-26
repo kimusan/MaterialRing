@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +16,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -384,31 +392,102 @@ fun SleepPatternCard(
 ) {
     val sortedSessions = remember(sessions) { sessions.sortedBy { it.startEpoch } }
     val segmentsBySession = remember(segments) { segments.groupBy { it.sessionId } }
+    val sessionsByDay = remember(sortedSessions) {
+        sortedSessions
+            .groupBy { epochMsToLocalEpochDay(it.endEpoch) }
+            .mapValues { (_, list) -> list.sortedBy { it.startEpoch } }
+    }
+
+    var selectedSessionIdx by remember(sortedSessions, period, anchorEpochDay) {
+        mutableIntStateOf(0)
+    }
+    val safeSessionIdx = selectedSessionIdx.coerceIn(0, sortedSessions.lastIndex.coerceAtLeast(0))
 
     ChartCard(
         title = "Sleep & Stages",
-        summary = sleepSummary(sortedSessions),
+        summary = sleepSummary(sortedSessions, period, sessionsByDay),
         accentColor = SleepDeepViolet,
         modifier = modifier,
     ) {
         if (sortedSessions.isEmpty()) {
             EmptyChartText()
         } else {
-            val focusSession = sortedSessions.last()
+            val focusSession = sortedSessions[safeSessionIdx]
             val focusSegments = segmentsBySession[focusSession.id].orEmpty()
-            val totalDurationMin = ((focusSession.endEpoch - focusSession.startEpoch) / 60_000L).toInt().coerceAtLeast(1)
+            val focusDurationMin = sessionDurationMin(focusSession).coerceAtLeast(1)
+            val totalDayMin = remember(sortedSessions) { sortedSessions.sumOf { sessionDurationMin(it) } }
 
-            // Calculate stage durations across all sessions in the current window
-            val allWindowSegments = if (period == HistoryPeriod.DAY && focusSegments.isNotEmpty()) {
-                focusSegments
-            } else {
-                segments
+            val dailyTotals = remember(sessionsByDay) {
+                sessionsByDay.values.map { dayList -> dayList.sumOf { sessionDurationMin(it) } }
             }
-            val stageTotals = remember(allWindowSegments, sortedSessions) {
-                computeStageTotals(allWindowSegments, sortedSessions)
+            val avgDailyMin = if (dailyTotals.isNotEmpty()) dailyTotals.average().roundToInt() else 0
+
+            val stageTotals = remember(period, focusSegments, focusSession, sessionsByDay, segmentsBySession) {
+                if (period == HistoryPeriod.DAY) {
+                    computeStageTotals(focusSegments, listOf(focusSession))
+                } else {
+                    computeAverageDailyStageTotals(sessionsByDay, segmentsBySession)
+                }
             }
-            val sleepScore = remember(totalDurationMin, stageTotals, goalSleepMinutes) {
-                computeSleepScore(totalDurationMin, stageTotals, goalSleepMinutes)
+            val scoreBasisMin = if (period == HistoryPeriod.DAY) focusDurationMin else avgDailyMin.coerceAtLeast(1)
+            val sleepScore = remember(scoreBasisMin, stageTotals, goalSleepMinutes) {
+                computeSleepScore(scoreBasisMin, stageTotals, goalSleepMinutes)
+            }
+
+            if (period == HistoryPeriod.DAY && sortedSessions.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    IconButton(
+                        onClick = { if (safeSessionIdx > 0) selectedSessionIdx = safeSessionIdx - 1 },
+                        enabled = safeSessionIdx > 0,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = "Previous sleep period",
+                        )
+                    }
+                    Text(
+                        text = "Period ${safeSessionIdx + 1} of ${sortedSessions.size}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SleepLightLavender,
+                    )
+                    IconButton(
+                        onClick = {
+                            if (safeSessionIdx < sortedSessions.lastIndex) selectedSessionIdx = safeSessionIdx + 1
+                        },
+                        enabled = safeSessionIdx < sortedSessions.lastIndex,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = "Next sleep period",
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    sortedSessions.forEachIndexed { idx, sess ->
+                        val durMin = sessionDurationMin(sess)
+                        val label = buildString {
+                            append("${idx + 1}. ${formatEpochTime(sess.startEpoch)}–${formatEpochTime(sess.endEpoch)}")
+                            append(" (${durMin / 60}h ${durMin % 60}m)")
+                            if (sess.isNap) append(" • Nap")
+                        }
+                        FilterChip(
+                            selected = idx == safeSessionIdx,
+                            onClick = { selectedSessionIdx = idx },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
             }
 
             // Header summary row with Sleep Score ring
@@ -420,11 +499,7 @@ fun SleepPatternCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val headlineMin = if (period == HistoryPeriod.DAY) {
-                        totalDurationMin
-                    } else {
-                        sortedSessions.map { ((it.endEpoch - it.startEpoch) / 60_000L).toInt() }.average().roundToInt()
-                    }
+                    val headlineMin = if (period == HistoryPeriod.DAY) focusDurationMin else avgDailyMin
                     Text(
                         text = "${headlineMin / 60}h ${headlineMin % 60}m",
                         style = MaterialTheme.typography.headlineMedium,
@@ -432,15 +507,27 @@ fun SleepPatternCard(
                         color = SleepLightLavender,
                     )
                     val windowText = if (period == HistoryPeriod.DAY) {
-                        "${formatEpochTime(focusSession.startEpoch)} – ${formatEpochTime(focusSession.endEpoch)}  •  ${formatEpochDate(focusSession.endEpoch)}"
+                        buildString {
+                            append("${formatEpochTime(focusSession.startEpoch)} – ${formatEpochTime(focusSession.endEpoch)}")
+                            append("  •  ${formatEpochDate(focusSession.endEpoch)}")
+                            if (focusSession.isNap) append("  •  Nap")
+                        }
                     } else {
-                        "Average across ${sortedSessions.size} night(s)  •  Goal ${goalSleepMinutes / 60}h"
+                        "Average across ${sessionsByDay.size} day(s)  •  ${sortedSessions.size} period(s)  •  Goal ${goalSleepMinutes / 60}h"
                     }
                     Text(
                         text = windowText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (period == HistoryPeriod.DAY && sortedSessions.size > 1) {
+                        Text(
+                            text = "Daily total: ${totalDayMin / 60}h ${totalDayMin % 60}m across ${sortedSessions.size} periods",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
 
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(64.dp)) {
@@ -498,14 +585,14 @@ fun SleepPatternCard(
                 )
             } else if (period != HistoryPeriod.DAY) {
                 SleepStackedBarChart(
-                    sessions = sortedSessions,
+                    sessionsByDay = sessionsByDay,
                     segmentsBySession = segmentsBySession,
                     period = period,
                     anchorEpochDay = anchorEpochDay,
                     height = 155.dp,
                 )
             } else {
-                NightBands(sortedSessions, 130.dp)
+                NightBands(sortedSessions, 130.dp, selectedIndex = safeSessionIdx)
                 Spacer(Modifier.height(4.dp))
                 XAxisTimeRow()
             }
@@ -524,6 +611,9 @@ private data class StageTotals(
 ) {
     val totalMin: Int get() = (deepMin + lightMin + remMin + awakeMin).coerceAtLeast(1)
 }
+
+private fun sessionDurationMin(s: SleepSession): Int =
+    ((s.endEpoch - s.startEpoch) / 60_000L).toInt().coerceAtLeast(0)
 
 /** Classify ring sleep stage code into 0=Awake, 1=REM, 2=Light, 3=Deep. */
 private fun classifySleepStage(stageCode: Int): Int = when (stageCode) {
@@ -552,7 +642,8 @@ private fun computeStageTotals(
     sessions: List<SleepSession>,
 ): StageTotals {
     if (segments.isEmpty()) {
-        val total = sessions.sumOf { ((it.endEpoch - it.startEpoch) / 60_000L).toInt().coerceAtLeast(0) }
+        val divisor = sessions.size.coerceAtLeast(1)
+        val total = sessions.sumOf { sessionDurationMin(it) } / divisor
         val deep = (total * 0.25f).roundToInt()
         val rem = (total * 0.20f).roundToInt()
         val awake = (total * 0.05f).roundToInt()
@@ -577,6 +668,50 @@ private fun computeStageTotals(
         lightMin = light / divisor,
         remMin = rem / divisor,
         awakeMin = awake / divisor,
+    )
+}
+
+private fun computeDayStageTotals(
+    daySessions: List<SleepSession>,
+    segmentsBySession: Map<Long, List<SleepSegment>>,
+): StageTotals {
+    var deep = 0
+    var light = 0
+    var rem = 0
+    var awake = 0
+    for (sess in daySessions) {
+        val segs = segmentsBySession[sess.id].orEmpty()
+        val t = computeStageTotals(segs, listOf(sess))
+        deep += t.deepMin
+        light += t.lightMin
+        rem += t.remMin
+        awake += t.awakeMin
+    }
+    return StageTotals(deepMin = deep, lightMin = light, remMin = rem, awakeMin = awake)
+}
+
+private fun computeAverageDailyStageTotals(
+    sessionsByDay: Map<Long, List<SleepSession>>,
+    segmentsBySession: Map<Long, List<SleepSegment>>,
+): StageTotals {
+    if (sessionsByDay.isEmpty()) return StageTotals(0, 0, 0, 0)
+    var deep = 0
+    var light = 0
+    var rem = 0
+    var awake = 0
+    for (daySessions in sessionsByDay.values) {
+        val day = computeDayStageTotals(daySessions, segmentsBySession)
+        deep += day.deepMin
+        light += day.lightMin
+        rem += day.remMin
+        awake += day.awakeMin
+    }
+    val days = sessionsByDay.size.coerceAtLeast(1)
+    return StageTotals(
+        deepMin = deep / days,
+        lightMin = light / days,
+        remMin = rem / days,
+        awakeMin = awake / days,
     )
 }
 
@@ -719,11 +854,11 @@ private fun SleepHypnogramChart(
 /**
  * Weekly & Monthly Stacked Stage Bar Chart (`QSleepWeekBarView` / `QSleepMonthBarView`).
  * Plots all 7 (Week) or 30 (Month) calendar days in the selected window, stacking Deep, Light,
- * REM, and Awake minutes for each night.
+ * REM, and Awake minutes across all sleep periods for each day.
  */
 @Composable
 private fun SleepStackedBarChart(
-    sessions: List<SleepSession>,
+    sessionsByDay: Map<Long, List<SleepSession>>,
     segmentsBySession: Map<Long, List<SleepSegment>>,
     period: HistoryPeriod,
     anchorEpochDay: Long,
@@ -734,30 +869,84 @@ private fun SleepStackedBarChart(
         val start = anchorEpochDay - (count - 1)
         (0 until count).map { start + it }
     }
-    val sessionByDay = remember(sessions) {
-        sessions.associateBy { epochMsToLocalEpochDay(it.endEpoch) }
-    }
-    var selectedIndex by remember(calendarDays, sessionByDay) {
-        val lastWithData = calendarDays.indexOfLast { sessionByDay.containsKey(it) }
+    var selectedIndex by remember(calendarDays, sessionsByDay) {
+        val lastWithData = calendarDays.indexOfLast { sessionsByDay.containsKey(it) }
         mutableIntStateOf(if (lastWithData >= 0) lastWithData else calendarDays.lastIndex.coerceAtLeast(0))
     }
     val selectedDay = calendarDays.getOrNull(selectedIndex) ?: anchorEpochDay
-    val selectedSession = sessionByDay[selectedDay]
+    val selectedDaySessions = sessionsByDay[selectedDay].orEmpty()
+    var selectedPeriodIndex by remember(selectedDay, selectedDaySessions) {
+        mutableIntStateOf(0)
+    }
+    val safePeriodIndex = selectedPeriodIndex.coerceIn(0, selectedDaySessions.lastIndex.coerceAtLeast(0))
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
 
+    val maxDayMin = remember(calendarDays, sessionsByDay) {
+        calendarDays.maxOfOrNull { day ->
+            sessionsByDay[day]?.sumOf { sessionDurationMin(it) } ?: 0
+        } ?: 0
+    }
+    val maxMin = maxOf(600f, ((maxDayMin + 59) / 60 * 60).toFloat())
+
     Column {
-        val durMin = selectedSession?.let { ((it.endEpoch - it.startEpoch) / 60_000L).toInt() } ?: 0
+        val durMin = selectedDaySessions.sumOf { sessionDurationMin(it) }
         Text(
-            text = if (durMin > 0) {
-                "${formatEpochDay(selectedDay)}  •  ${durMin / 60}h ${durMin % 60}m"
-            } else {
-                "${formatEpochDay(selectedDay)}  •  No sleep recorded"
+            text = when {
+                selectedDaySessions.size > 1 ->
+                    "${formatEpochDay(selectedDay)}  •  ${durMin / 60}h ${durMin % 60}m (${selectedDaySessions.size} periods)"
+                durMin > 0 ->
+                    "${formatEpochDay(selectedDay)}  •  ${durMin / 60}h ${durMin % 60}m"
+                else ->
+                    "${formatEpochDay(selectedDay)}  •  No sleep recorded"
             },
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold,
             color = SleepLightLavender,
         )
+        if (selectedDaySessions.size > 1) {
+            val pSess = selectedDaySessions[safePeriodIndex]
+            val pDur = sessionDurationMin(pSess)
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                IconButton(
+                    onClick = { if (safePeriodIndex > 0) selectedPeriodIndex = safePeriodIndex - 1 },
+                    enabled = safePeriodIndex > 0,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                        contentDescription = "Previous sleep period",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Text(
+                    text = "${safePeriodIndex + 1}/${selectedDaySessions.size}: " +
+                        "${formatEpochTime(pSess.startEpoch)}–${formatEpochTime(pSess.endEpoch)} (${pDur / 60}h ${pDur % 60}m)" +
+                        (if (pSess.isNap) " • Nap" else ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                IconButton(
+                    onClick = {
+                        if (safePeriodIndex < selectedDaySessions.lastIndex) {
+                            selectedPeriodIndex = safePeriodIndex + 1
+                        }
+                    },
+                    enabled = safePeriodIndex < selectedDaySessions.lastIndex,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Next sleep period",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(4.dp))
 
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -787,7 +976,6 @@ private fun SleepStackedBarChart(
                     },
             ) {
                 if (calendarDays.isEmpty()) return@Canvas
-                val maxMin = 600f // 10 hours scale
                 listOf(1f / 3f, 2f / 3f, 1f).forEach { frac ->
                     val y = size.height * (1f - frac)
                     drawLine(
@@ -801,9 +989,9 @@ private fun SleepStackedBarChart(
                 val slotW = size.width / calendarDays.size
                 val barW = (slotW * 0.55f).coerceIn(4f, 34f)
                 calendarDays.forEachIndexed { idx, day ->
-                    val sess = sessionByDay[day]
+                    val daySessions = sessionsByDay[day].orEmpty()
                     val left = idx * slotW + (slotW - barW) / 2f
-                    if (sess == null) {
+                    if (daySessions.isEmpty()) {
                         drawRoundRect(
                             color = SleepLightLavender.copy(alpha = 0.16f),
                             topLeft = Offset(left, size.height - 3f),
@@ -811,8 +999,7 @@ private fun SleepStackedBarChart(
                             cornerRadius = CornerRadius(2f, 2f),
                         )
                     } else {
-                        val segs = segmentsBySession[sess.id].orEmpty()
-                        val totals = computeStageTotals(segs, listOf(sess))
+                        val totals = computeDayStageTotals(daySessions, segmentsBySession)
                         val parts = listOf(
                             SleepDeepViolet to totals.deepMin,
                             SleepLightLavender to totals.lightMin,
@@ -844,7 +1031,13 @@ private fun SleepStackedBarChart(
                 verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.End,
             ) {
-                listOf("10h", "6.5h", "3.5h", "0h").forEach { lbl ->
+                val maxHours = (maxMin / 60f).roundToInt()
+                val topLabels = if (maxHours == 10) {
+                    listOf("10h", "6.5h", "3.5h", "0h")
+                } else {
+                    listOf("${maxHours}h", "${(maxHours * 2f / 3f).roundToInt()}h", "${(maxHours / 3f).roundToInt()}h", "0h")
+                }
+                topLabels.forEach { lbl ->
                     Text(lbl, style = MaterialTheme.typography.labelSmall, color = labelColor)
                 }
             }
@@ -2513,8 +2706,8 @@ private fun EmptyChartText() {
 }
 
 @Composable
-private fun NightBands(sessions: List<SleepSession>, height: Dp) {
-    val bandColor = SleepDeepViolet.copy(alpha = 0.8f)
+private fun NightBands(sessions: List<SleepSession>, height: Dp, selectedIndex: Int = -1) {
+    val bandColor = SleepDeepViolet
     Canvas(modifier = Modifier.fillMaxWidth().height(height)) {
         if (sessions.isEmpty()) return@Canvas
         val rowH = size.height / sessions.size
@@ -2526,8 +2719,9 @@ private fun NightBands(sessions: List<SleepSession>, height: Dp) {
             val x0 = (startH / 24f * size.width).coerceIn(0f, size.width)
             val x1 = (endH / 24f * size.width).coerceIn(0f, size.width)
             val top = i * rowH + (rowH - bandH) / 2f
+            val alpha = if (selectedIndex < 0 || i == selectedIndex) 0.9f else 0.35f
             drawRoundRect(
-                color = bandColor,
+                color = bandColor.copy(alpha = alpha),
                 topLeft = Offset(x0, top),
                 size = Size((x1 - x0).coerceAtLeast(4f), bandH),
                 cornerRadius = CornerRadius(bandH / 2f, bandH / 2f),
@@ -2539,7 +2733,16 @@ private fun NightBands(sessions: List<SleepSession>, height: Dp) {
 private const val MinutesInDay = 1440L
 private const val EpochMsPerMinute = 60_000L
 
-private fun minutesOfDay(epochMs: Long): Long = (epochMs / EpochMsPerMinute) % MinutesInDay
+private fun minutesOfDay(epochMs: Long): Long {
+    val time = runCatching {
+        Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()).toLocalTime()
+    }.getOrNull()
+    return if (time != null) {
+        (time.hour * 60 + time.minute).toLong()
+    } else {
+        (epochMs / EpochMsPerMinute) % MinutesInDay
+    }
+}
 
 private fun formatEpochDay(epochDay: Long): String =
     runCatching { LocalDate.ofEpochDay(epochDay).format(ShortDateFmt) }.getOrDefault("")
@@ -2573,9 +2776,22 @@ private fun bpSummary(sorted: List<BloodPressure>): String? =
     if (sorted.isEmpty()) null
     else "Latest ${sorted.last().sbp}/${sorted.last().dbp} mmHg  •  ${sorted.size} reading(s)"
 
-private fun sleepSummary(sessions: List<SleepSession>): String? =
-    if (sessions.isEmpty()) null
-    else {
-        val avgMin = sessions.map { (it.endEpoch - it.startEpoch) / 60_000L }.average().toInt()
-        "${sessions.size} night(s)  •  Avg ${avgMin / 60}h ${avgMin % 60}m"
+private fun sleepSummary(
+    sessions: List<SleepSession>,
+    period: HistoryPeriod,
+    sessionsByDay: Map<Long, List<SleepSession>>,
+): String? {
+    if (sessions.isEmpty()) return null
+    if (period == HistoryPeriod.DAY) {
+        val totalMin = sessions.sumOf { sessionDurationMin(it) }
+        val totalText = "${totalMin / 60}h ${totalMin % 60}m"
+        return if (sessions.size == 1) {
+            "1 period  •  $totalText"
+        } else {
+            "${sessions.size} periods  •  Total $totalText"
+        }
     }
+    val dailyMins = sessionsByDay.values.map { dayList -> dayList.sumOf { sessionDurationMin(it) } }
+    val avgMin = if (dailyMins.isNotEmpty()) dailyMins.average().roundToInt() else 0
+    return "${sessionsByDay.size} day(s) (${sessions.size} period(s))  •  Avg ${avgMin / 60}h ${avgMin % 60}m/day"
+}

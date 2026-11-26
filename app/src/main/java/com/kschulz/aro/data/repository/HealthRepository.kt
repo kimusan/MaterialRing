@@ -78,6 +78,9 @@ class HealthRepository @Inject constructor(
     fun observeLatestMainSleep(ringMac: String? = null): Flow<SleepSession?> =
         scoped(null) { pid -> sleep.observeLatestMain(pid, ringMac) }
 
+    fun observeSleepSessionsSince(sinceMs: Long, ringMac: String? = null): Flow<List<SleepSession>> =
+        scoped(emptyList()) { pid -> sleep.observeSince(pid, sinceMs, ringMac) }
+
     fun observeSegments(sessionId: Long): Flow<List<SleepSegment>> =
         sleep.segments(sessionId)
 
