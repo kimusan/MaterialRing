@@ -15,6 +15,7 @@ import com.kschulz.aro.data.model.SleepSegment
 import com.kschulz.aro.data.model.SleepSession
 import com.kschulz.aro.data.model.Spo2Sample
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 import com.kschulz.aro.data.model.StressSample
 import com.kschulz.aro.data.model.TemperatureSample
 import com.kschulz.aro.data.repository.DeviceRepository
@@ -147,6 +148,14 @@ class HistoryViewModel @Inject constructor(
     val steps: StateFlow<List<StepDay>> = queryFlow
         .flatMapLatest { q ->
             health.observeStepsBetween(q.fromDay, q.toDay, q.ringMac)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val stepHours: StateFlow<List<StepHour>> = queryFlow
+        .flatMapLatest { q ->
+            val fromHour = time.dayStartEpochMs(q.fromDay) / 3_600_000L
+            val toHour = (time.dayStartEpochMs(q.toDay + 1) / 3_600_000L) - 1L
+            health.observeStepHoursBetween(fromHour, toHour, q.ringMac)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 

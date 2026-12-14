@@ -3,6 +3,7 @@ package com.kschulz.aro.data.ble
 import com.kschulz.aro.data.model.Profile
 import com.kschulz.aro.data.model.Spo2Sample
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 
 /**
  * Pure byte parsers for the ring response payloads. No Android, no transport: ByteArray in,
@@ -464,11 +465,32 @@ object RingPayloads {
         return total <= 0 || cur >= total - 1
     }
 
+    data class StepDetailParse(
+        val day: StepDay,
+        val hours: List<StepHour>,
+    )
+
     /**
      * Parses a multi-packet 0x43 (`ReadDetailSportDataRsp.smali` + `StepDetailRepository.smali`)
      * response into a daily [StepDay] total.
      */
-    fun parseDetailSportPackets(packets: List<ByteArray>, epochDay: Long): StepDay? {
+    fun parseDetailSportPackets(packets: List<ByteArray>, epochDay: Long): StepDay? =
+        parseDetailSportHourly(
+            packets = packets,
+            epochDay = epochDay,
+            dayStartEpochMs = epochDay * SECONDS_PER_DAY * 1000L,
+        )?.day
+
+    /**
+     * Parses a multi-packet 0x43 (`ReadDetailSportDataRsp.smali` + `StepDetailRepository.smali`)
+     * response into both a daily [StepDay] total and per-hour [StepHour] buckets (summing the
+     * 4 x 15-minute slots per hour `timeIndex / 4`).
+     */
+    fun parseDetailSportHourly(
+        packets: List<ByteArray>,
+        epochDay: Long,
+        dayStartEpochMs: Long,
+    ): StepDetailParse? {
         if (packets.isEmpty()) return null
         val header = packets.firstOrNull { it.size >= 3 && (it[0].toInt() and 0xFF) == 0xF0 }
         val calorieMultiplier = if (header != null && (header[2].toInt() and 0xFF) == 1) 10 else 1
@@ -483,6 +505,9 @@ object RingPayloads {
         var totalSteps = 0
         var totalDistance = 0
         var totalCalorieRaw = 0
+        val hourSteps = IntArray(24)
+        val hourDistance = IntArray(24)
+        val hourCalorieRaw = IntArray(24)
         val seenSlots = HashSet<Int>()
 
         for (pkt in dataPackets) {
@@ -495,16 +520,38 @@ object RingPayloads {
             totalCalorieRaw += slotCalorie
             totalSteps += slotSteps
             totalDistance += slotDistance
+            val hour = (timeIndex / 4).coerceIn(0, 23)
+            hourSteps[hour] += slotSteps
+            hourDistance[hour] += slotDistance
+            hourCalorieRaw[hour] += slotCalorie
         }
         if (totalSteps <= 0 && totalCalorieRaw <= 0 && totalDistance <= 0) return null
 
-        return StepDay(
-            profileId = 0,
-            date = epochDay,
-            steps = totalSteps,
-            distanceMeters = totalDistance,
-            calories = totalCalorieRaw / 1000,
-            durationMin = seenSlots.size * 15,
+        val dayStartHour = dayStartEpochMs / 3_600_000L
+        val hours = (0 until 24).mapNotNull { h ->
+            if (hourSteps[h] > 0 || hourDistance[h] > 0 || hourCalorieRaw[h] > 0) {
+                StepHour(
+                    profileId = 0,
+                    epochHour = dayStartHour + h,
+                    steps = hourSteps[h],
+                    distanceMeters = hourDistance[h],
+                    calories = hourCalorieRaw[h] / 1000,
+                )
+            } else {
+                null
+            }
+        }
+
+        return StepDetailParse(
+            day = StepDay(
+                profileId = 0,
+                date = epochDay,
+                steps = totalSteps,
+                distanceMeters = totalDistance,
+                calories = totalCalorieRaw / 1000,
+                durationMin = seenSlots.size * 15,
+            ),
+            hours = hours,
         )
     }
 

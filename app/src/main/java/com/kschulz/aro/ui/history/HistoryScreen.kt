@@ -76,6 +76,7 @@ fun HistoryScreen(
     val rings by viewModel.rings.collectAsStateWithLifecycle()
     val selectedRingMac by viewModel.selectedRingMac.collectAsStateWithLifecycle()
     val steps by viewModel.steps.collectAsStateWithLifecycle()
+    val stepHours by viewModel.stepHours.collectAsStateWithLifecycle()
     val weekStripSteps by viewModel.weekStripSteps.collectAsStateWithLifecycle()
     val sleep by viewModel.sleep.collectAsStateWithLifecycle()
     val sleepSegments by viewModel.sleepSegments.collectAsStateWithLifecycle()
@@ -160,9 +161,9 @@ fun HistoryScreen(
             item {
                 StepsChartCard(
                     days = steps,
+                    stepHours = stepHours,
                     period = period,
                     anchorEpochDay = anchorDay,
-                    weekStripSteps = weekStripSteps,
                     profile = profile,
                     useMetric = useMetric,
                 )

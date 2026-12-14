@@ -7,6 +7,7 @@ import com.kschulz.aro.data.db.HeartRateDao
 import com.kschulz.aro.data.db.SleepDao
 import com.kschulz.aro.data.db.Spo2Dao
 import com.kschulz.aro.data.db.StepDayDao
+import com.kschulz.aro.data.db.StepHourDao
 import com.kschulz.aro.data.model.BodyBatteryPoint
 import com.kschulz.aro.data.model.BloodPressure
 import com.kschulz.aro.data.model.BpSource
@@ -15,8 +16,11 @@ import com.kschulz.aro.data.model.SleepSegment
 import com.kschulz.aro.data.model.SleepSession
 import com.kschulz.aro.data.model.Spo2Sample
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 import com.kschulz.aro.data.model.StressSample
 import com.kschulz.aro.data.model.TemperatureSample
+import java.time.Instant
+import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.Flow
@@ -34,6 +38,7 @@ import kotlinx.coroutines.flow.map
 @Singleton
 class HealthRepository @Inject constructor(
     private val steps: StepDayDao,
+    private val stepHours: StepHourDao,
     private val sleep: SleepDao,
     private val heartRate: HeartRateDao,
     private val bloodPressure: BloodPressureDao,
@@ -54,6 +59,13 @@ class HealthRepository @Inject constructor(
             }
         }
 
+    fun observeStepHoursBetween(fromHour: Long, toHour: Long, ringMac: String? = null): Flow<List<StepHour>> =
+        scoped(emptyList()) { pid ->
+            stepHours.observeBetween(pid, fromHour, toHour, ringMac).map { rows ->
+                if (ringMac == null) combineStepHoursByEpochHour(rows) else rows
+            }
+        }
+
     fun observeTodaySteps(todayEpochDay: Long, ringMac: String? = null): Flow<StepDay?> =
         scoped(null) { pid ->
             steps.observeForDate(pid, todayEpochDay, ringMac).map { rows ->
@@ -62,9 +74,57 @@ class HealthRepository @Inject constructor(
         }
 
     override suspend fun upsertSteps(profileId: Long, days: List<StepDay>) {
-        if (days.isNotEmpty()) {
+        if (days.isEmpty()) return
+        val mac = activeRingMac()
+        val tagged = days.map { it.copy(profileId = profileId, ringMac = it.ringMac.ifBlank { mac }) }
+        steps.upsertAll(tagged)
+
+        // For rings/live updates that report only cumulative daily totals for today (e.g. Luck Ring,
+        // JRing, Samsung, or live 0x48 refreshes before 0x43 flushes), attribute positive step
+        // growth to the current local hour if not already accounted for in step_hours.
+        val nowMs = System.currentTimeMillis()
+        val zone = ZoneId.systemDefault()
+        val todayLocal = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        val todayEpochDay = todayLocal.toEpochDay()
+        val todayStartHour = todayLocal.atStartOfDay(zone).toInstant().toEpochMilli() / 3_600_000L
+        val nowHour = nowMs / 3_600_000L
+
+        for (day in tagged) {
+            if (day.date != todayEpochDay || day.steps <= 0) continue
+            val existingHours = stepHours.getForRingBetween(
+                profileId = profileId,
+                fromHour = todayStartHour,
+                toHour = todayStartHour + 23,
+                ringMac = day.ringMac,
+            )
+            val recordedSteps = existingHours.sumOf { it.steps }
+            if (day.steps > recordedSteps) {
+                val deltaSteps = day.steps - recordedSteps
+                val deltaDist = (day.distanceMeters - existingHours.sumOf { it.distanceMeters }).coerceAtLeast(0)
+                val deltaCal = (day.calories - existingHours.sumOf { it.calories }).coerceAtLeast(0)
+                val current = existingHours.firstOrNull { it.epochHour == nowHour }
+                stepHours.upsertAll(
+                    listOf(
+                        StepHour(
+                            profileId = profileId,
+                            epochHour = nowHour,
+                            steps = (current?.steps ?: 0) + deltaSteps,
+                            distanceMeters = (current?.distanceMeters ?: 0) + deltaDist,
+                            calories = (current?.calories ?: 0) + deltaCal,
+                            ringMac = day.ringMac,
+                        ),
+                    ),
+                )
+            }
+        }
+    }
+
+    override suspend fun upsertStepHours(profileId: Long, hours: List<StepHour>) {
+        if (hours.isNotEmpty()) {
             val mac = activeRingMac()
-            steps.upsertAll(days.map { it.copy(profileId = profileId, ringMac = it.ringMac.ifBlank { mac }) })
+            stepHours.upsertAll(
+                hours.map { it.copy(profileId = profileId, ringMac = it.ringMac.ifBlank { mac }) },
+            )
         }
     }
 
@@ -252,6 +312,28 @@ class HealthRepository @Inject constructor(
                         distanceMeters = active.sumOf { it.distanceMeters },
                         calories = active.sumOf { it.calories },
                         durationMin = active.sumOf { it.durationMin },
+                        ringMac = "",
+                    )
+                }
+        }
+
+        /** Combines per-ring [StepHour] rows into a single hourly total per epoch hour. */
+        fun combineStepHoursByEpochHour(rows: List<StepHour>): List<StepHour> {
+            if (rows.isEmpty()) return emptyList()
+            return rows
+                .groupBy { it.epochHour }
+                .toSortedMap()
+                .values
+                .map { hourRows ->
+                    val tagged = hourRows.filter { it.ringMac.isNotBlank() }
+                    val active = if (tagged.isNotEmpty()) tagged else hourRows
+                    val first = active.first()
+                    StepHour(
+                        profileId = first.profileId,
+                        epochHour = first.epochHour,
+                        steps = active.sumOf { it.steps },
+                        distanceMeters = active.sumOf { it.distanceMeters },
+                        calories = active.sumOf { it.calories },
                         ringMac = "",
                     )
                 }

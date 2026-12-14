@@ -24,6 +24,7 @@ object DatabaseModule {
                 AroDatabase.MIGRATION_4_5,
                 AroDatabase.MIGRATION_5_6,
                 AroDatabase.MIGRATION_6_7,
+                AroDatabase.MIGRATION_7_8,
             )
             .fallbackToDestructiveMigration()
             .build()
@@ -39,6 +40,9 @@ object DatabaseModule {
 
     @Provides
     fun provideStepDayDao(db: AroDatabase) = db.stepDayDao()
+
+    @Provides
+    fun provideStepHourDao(db: AroDatabase) = db.stepHourDao()
 
     @Provides
     fun provideSleepDao(db: AroDatabase) = db.sleepDao()

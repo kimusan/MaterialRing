@@ -62,6 +62,7 @@ import com.kschulz.aro.data.model.Profile
 import com.kschulz.aro.data.model.SleepSegment
 import com.kschulz.aro.data.model.SleepSession
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -173,15 +174,16 @@ fun WeekProgressStripCard(
 }
 
 /**
- * Steps & Activity card supporting Day (concentric goal rings + 7-day context bar chart),
+ * Steps & Activity card supporting Day (concentric goal rings + 24-hour per-hour bar chart),
  * Week (7-day bar chart), and Month (30-day bar chart) with touch scrubbing and 2x2 summary grid.
  */
 @Composable
 fun StepsChartCard(
     days: List<StepDay>,
+    stepHours: List<StepHour> = emptyList(),
     period: HistoryPeriod = HistoryPeriod.MONTH,
     anchorEpochDay: Long = LocalDate.now().toEpochDay(),
-    weekStripSteps: List<StepDay> = days,
+    @Suppress("UNUSED_PARAMETER") weekStripSteps: List<StepDay> = days,
     profile: Profile? = null,
     useMetric: Boolean = true,
     modifier: Modifier = Modifier,
@@ -190,35 +192,60 @@ fun StepsChartCard(
     val goalCalories = profile?.goalCalories ?: Profile.DEFAULT_GOAL_CALORIES
     val goalDistance = profile?.goalDistanceMeters ?: Profile.DEFAULT_GOAL_DISTANCE_METERS
 
-    val chartDays = remember(days, weekStripSteps, period, anchorEpochDay) {
-        val count = if (period == HistoryPeriod.DAY) 7 else period.days
-        val source = if (period == HistoryPeriod.DAY) weekStripSteps else days
-        val byDate = source.associateBy { it.date }
-        val start = anchorEpochDay - (count - 1)
-        (0 until count).map { idx ->
-            val d = start + idx
-            byDate[d] ?: StepDay(profileId = 0, date = d, steps = 0, distanceMeters = 0, calories = 0, durationMin = 0)
-        }
-    }
-
-    var selectedIndex by remember(chartDays) {
-        mutableIntStateOf((chartDays.indexOfLast { it.steps > 0 }).takeIf { it >= 0 } ?: chartDays.lastIndex.coerceAtLeast(0))
-    }
-    val selectedDay = chartDays.getOrNull(selectedIndex)
     val todayRecord = remember(days, anchorEpochDay) {
         days.firstOrNull { it.date == anchorEpochDay } ?: days.lastOrNull()
     }
 
+    val hourlySlots = remember(stepHours, anchorEpochDay, period, useMetric) {
+        if (period != HistoryPeriod.DAY) {
+            emptyList()
+        } else {
+            buildPeriodSlots(
+                period = HistoryPeriod.DAY,
+                anchorEpochDay = anchorEpochDay,
+                items = stepHours,
+                extractEpochMs = { it.epochHour * 3_600_000L },
+                aggregate = { list -> list.sumOf { it.steps } },
+                formatDetail = { list ->
+                    val kcal = list.sumOf { it.calories }
+                    val dist = list.sumOf { it.distanceMeters }
+                    "$kcal kcal  •  ${formatDistance(dist, useMetric)}"
+                },
+            )
+        }
+    }
+    var selectedHourIndex by remember(hourlySlots) {
+        val lastNonZero = hourlySlots.indexOfLast { it.value > 0 }
+        mutableIntStateOf(if (lastNonZero >= 0) lastNonZero else hourlySlots.lastIndex.coerceAtLeast(0))
+    }
+
+    val chartDays = remember(days, period, anchorEpochDay) {
+        if (period == HistoryPeriod.DAY) {
+            emptyList()
+        } else {
+            val count = period.days
+            val byDate = days.associateBy { it.date }
+            val start = anchorEpochDay - (count - 1)
+            (0 until count).map { idx ->
+                val d = start + idx
+                byDate[d] ?: StepDay(profileId = 0, date = d, steps = 0, distanceMeters = 0, calories = 0, durationMin = 0)
+            }
+        }
+    }
+    var selectedDayIndex by remember(chartDays) {
+        mutableIntStateOf((chartDays.indexOfLast { it.steps > 0 }).takeIf { it >= 0 } ?: chartDays.lastIndex.coerceAtLeast(0))
+    }
+
     ChartCard(
         title = "Steps & Activity",
-        summary = stepsSummary(days, useMetric),
+        summary = stepsSummary(days, useMetric, period),
         accentColor = StepCyan,
         modifier = modifier,
     ) {
         if (period == HistoryPeriod.DAY) {
-            val stepsVal = todayRecord?.steps ?: 0
-            val calVal = todayRecord?.calories ?: 0
-            val distVal = todayRecord?.distanceMeters ?: 0
+            val stepsVal = todayRecord?.steps ?: stepHours.sumOf { it.steps }
+            val calVal = todayRecord?.calories ?: stepHours.sumOf { it.calories }
+            val distVal = todayRecord?.distanceMeters ?: stepHours.sumOf { it.distanceMeters }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -246,14 +273,12 @@ fun StepsChartCard(
                 }
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-        }
 
-        val hasAnySteps = chartDays.any { it.steps > 0 }
-        if (!hasAnySteps) {
-            EmptyChartText()
-        } else {
-            selectedDay?.let { sel ->
-                val dateLabel = formatEpochDay(sel.date)
+            val hasHourlySteps = hourlySlots.any { it.value > 0 }
+            if (!hasHourlySteps && stepsVal <= 0) {
+                EmptyChartText()
+            } else {
+                val selHour = hourlySlots.getOrNull(selectedHourIndex)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -261,53 +286,125 @@ fun StepsChartCard(
                 ) {
                     Column {
                         Text(
-                            text = "${sel.steps} steps",
+                            text = if (hasHourlySteps) {
+                                "${selHour?.value ?: 0} steps"
+                            } else {
+                                "Hourly breakdown unavailable"
+                            },
                             style = MaterialTheme.typography.headlineSmall,
-                            color = StepCyan,
+                            color = if (hasHourlySteps && (selHour?.value ?: 0) > 0) StepCyan else StepCyan.copy(alpha = 0.6f),
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "$dateLabel  •  ${sel.calories} kcal  •  ${formatDistance(sel.distanceMeters, useMetric)}",
+                            text = if (hasHourlySteps) {
+                                val detail = selHour?.detailText.orEmpty()
+                                val label = selHour?.labelText.orEmpty()
+                                if (detail.isNotEmpty()) "$label  •  $detail" else label
+                            } else {
+                                "$stepsVal total steps on ${formatEpochDay(anchorEpochDay)} • Sync while connected to fetch hourly detail"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        text = "Tap/drag bars",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (hasHourlySteps) {
+                        Text(
+                            text = "Tap/drag bars",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
+                InteractiveBarChart(
+                    values = hourlySlots.map { it.value },
+                    selectedIndex = selectedHourIndex,
+                    onSelectIndex = { selectedHourIndex = it },
+                    barColor = StepCyan,
+                    goalLine = null,
+                    height = 160.dp,
+                    formatYLabel = { v -> if (v >= 1000) String.format(Locale.US, "%.1fk", v / 1000f) else v.toString() },
+                )
+                Spacer(Modifier.height(4.dp))
+                XAxisTimeRow()
             }
 
-            InteractiveBarChart(
-                values = chartDays.map { it.steps },
-                selectedIndex = selectedIndex,
-                onSelectIndex = { selectedIndex = it },
-                barColor = StepCyan,
-                goalLine = goalSteps,
-                height = 160.dp,
-                formatYLabel = { v -> if (v >= 1000) String.format(Locale.US, "%.1fk", v / 1000f) else v.toString() },
-            )
-            Spacer(Modifier.height(4.dp))
-            XAxisDateRow(chartDays.map { it.date })
-        }
-
-        if (days.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            val totalSteps = days.sumOf { it.steps }
-            val avgSteps = totalSteps / days.size.coerceAtLeast(1)
-            val totalDist = days.sumOf { it.distanceMeters }
-            val totalCal = days.sumOf { it.calories }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                StatMiniBox("Total steps", "$totalSteps", StepCyan, Modifier.weight(1f))
-                StatMiniBox("Daily average", "$avgSteps", StepCyan, Modifier.weight(1f))
+            if (stepsVal > 0 || stepHours.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                val peakHourSteps = hourlySlots.maxOfOrNull { it.value } ?: 0
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    StatMiniBox("Total steps", "$stepsVal", StepCyan, Modifier.weight(1f))
+                    StatMiniBox("Peak hour", "$peakHourSteps", StepCyan, Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    StatMiniBox("Total distance", formatDistance(distVal, useMetric), DistanceGreen, Modifier.weight(1f))
+                    StatMiniBox("Total calories", "$calVal kcal", CalorieCrimson, Modifier.weight(1f))
+                }
             }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                StatMiniBox("Total distance", formatDistance(totalDist, useMetric), DistanceGreen, Modifier.weight(1f))
-                StatMiniBox("Total calories", "$totalCal kcal", CalorieCrimson, Modifier.weight(1f))
+        } else {
+            val selectedDay = chartDays.getOrNull(selectedDayIndex)
+            val hasAnySteps = chartDays.any { it.steps > 0 }
+            if (!hasAnySteps) {
+                EmptyChartText()
+            } else {
+                selectedDay?.let { sel ->
+                    val dateLabel = formatEpochDay(sel.date)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Column {
+                            Text(
+                                text = "${sel.steps} steps",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = StepCyan,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "$dateLabel  •  ${sel.calories} kcal  •  ${formatDistance(sel.distanceMeters, useMetric)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = "Tap/drag bars",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                InteractiveBarChart(
+                    values = chartDays.map { it.steps },
+                    selectedIndex = selectedDayIndex,
+                    onSelectIndex = { selectedDayIndex = it },
+                    barColor = StepCyan,
+                    goalLine = goalSteps,
+                    height = 160.dp,
+                    formatYLabel = { v -> if (v >= 1000) String.format(Locale.US, "%.1fk", v / 1000f) else v.toString() },
+                )
+                Spacer(Modifier.height(4.dp))
+                XAxisDateRow(chartDays.map { it.date })
+            }
+
+            if (days.isNotEmpty()) {
+                Spacer(Modifier.height(12.dp))
+                val totalSteps = days.sumOf { it.steps }
+                val avgSteps = totalSteps / days.size.coerceAtLeast(1)
+                val totalDist = days.sumOf { it.distanceMeters }
+                val totalCal = days.sumOf { it.calories }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    StatMiniBox("Total steps", "$totalSteps", StepCyan, Modifier.weight(1f))
+                    StatMiniBox("Daily average", "$avgSteps", StepCyan, Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    StatMiniBox("Total distance", formatDistance(totalDist, useMetric), DistanceGreen, Modifier.weight(1f))
+                    StatMiniBox("Total calories", "$totalCal kcal", CalorieCrimson, Modifier.weight(1f))
+                }
             }
         }
     }
@@ -2764,12 +2861,20 @@ private fun formatDistance(meters: Int, useMetric: Boolean): String =
         String.format(Locale.US, "%.2f mi", meters / 1609.34f)
     }
 
-private fun stepsSummary(days: List<StepDay>, useMetric: Boolean): String? =
+private fun stepsSummary(
+    days: List<StepDay>,
+    useMetric: Boolean,
+    period: HistoryPeriod = HistoryPeriod.MONTH,
+): String? =
     if (days.isEmpty()) null
     else {
         val total = days.sumOf { it.steps }
         val dist = days.sumOf { it.distanceMeters }
-        "Total $total steps  •  Avg ${total / days.size}/day  •  ${formatDistance(dist, useMetric)}"
+        if (period == HistoryPeriod.DAY) {
+            "Today $total steps  •  ${formatDistance(dist, useMetric)}"
+        } else {
+            "Total $total steps  •  Avg ${total / days.size}/day  •  ${formatDistance(dist, useMetric)}"
+        }
     }
 
 private fun bpSummary(sorted: List<BloodPressure>): String? =

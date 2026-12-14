@@ -15,6 +15,7 @@ import com.kschulz.aro.data.model.SleepSegment
 import com.kschulz.aro.data.model.SleepSession
 import com.kschulz.aro.data.model.Spo2Sample
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 import com.kschulz.aro.data.model.StressSample
 import com.kschulz.aro.data.model.TemperatureSample
 
@@ -24,6 +25,7 @@ import com.kschulz.aro.data.model.TemperatureSample
         Ring::class,
         AppSetting::class,
         StepDay::class,
+        StepHour::class,
         SleepSession::class,
         SleepSegment::class,
         HeartRateSample::class,
@@ -33,7 +35,7 @@ import com.kschulz.aro.data.model.TemperatureSample
         TemperatureSample::class,
         StressSample::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 @TypeConverters(BpSourceConverter::class)
@@ -42,6 +44,7 @@ abstract class AroDatabase : RoomDatabase() {
     abstract fun ringDao(): RingDao
     abstract fun settingsDao(): SettingsDao
     abstract fun stepDayDao(): StepDayDao
+    abstract fun stepHourDao(): StepHourDao
     abstract fun sleepDao(): SleepDao
     abstract fun heartRateDao(): HeartRateDao
     abstract fun bloodPressureDao(): BloodPressureDao
@@ -148,6 +151,21 @@ abstract class AroDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     "CREATE INDEX IF NOT EXISTS `index_sleep_segments_sessionId` ON `sleep_segments` (`sessionId`)",
+                )
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `step_hours` (" +
+                        "`profileId` INTEGER NOT NULL, " +
+                        "`epochHour` INTEGER NOT NULL, " +
+                        "`steps` INTEGER NOT NULL, " +
+                        "`distanceMeters` INTEGER NOT NULL, " +
+                        "`calories` INTEGER NOT NULL, " +
+                        "`ringMac` TEXT NOT NULL DEFAULT '', " +
+                        "PRIMARY KEY(`profileId`, `epochHour`, `ringMac`))",
                 )
             }
         }

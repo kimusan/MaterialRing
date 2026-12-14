@@ -6,6 +6,7 @@ import com.kschulz.aro.data.model.SleepSegment
 import com.kschulz.aro.data.model.SleepSession
 import com.kschulz.aro.data.model.Spo2Sample
 import com.kschulz.aro.data.model.StepDay
+import com.kschulz.aro.data.model.StepHour
 
 /**
  * The upsert surface the sync engine writes to. Kept as a narrow interface so
@@ -15,6 +16,7 @@ import com.kschulz.aro.data.model.StepDay
  */
 interface HealthStore {
     suspend fun upsertSteps(profileId: Long, days: List<StepDay>)
+    suspend fun upsertStepHours(profileId: Long, hours: List<StepHour>) {}
     suspend fun upsertBloodPressure(profileId: Long, readings: List<BloodPressure>)
     suspend fun upsertHeartRate(profileId: Long, samples: List<HeartRateSample>)
     suspend fun upsertSleep(profileId: Long, session: SleepSession, segments: List<SleepSegment>)

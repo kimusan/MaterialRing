@@ -115,7 +115,7 @@ class SyncEngine @Inject constructor(
 
         for (daysAgo in days) {
             val epochDay = time.epochDayForOffset(daysAgo)
-            steps += pullStepsForDay(profileId, epochDay, daysAgo).size
+            steps += pullStepsForDay(profileId, epochDay, daysAgo, time).size
             val dayHr = pullHeartRate(profileId, epochDay, daysAgo, time)
             hrSamples += dayHr.size
             pulledHrSamples += dayHr
@@ -188,7 +188,7 @@ class SyncEngine @Inject constructor(
     /** Fast incremental refresh for today's steps (`0x48`), triggered on `0x73` dataType `0x04`. */
     suspend fun syncTodaySteps(profileId: Long, time: TimeSource): Int {
         if (!command.isConnected) return 0
-        return pullStepsForDay(profileId, time.todayEpochDay(), 0).size
+        return pullStepsForDay(profileId, time.todayEpochDay(), 0, time).size
     }
 
     /** Fast incremental refresh for today's HR (`0x15`), triggered on `0x73` dataType `0x01`. */
@@ -780,46 +780,72 @@ class SyncEngine @Inject constructor(
         )
     }
 
-    private suspend fun pullStepsForDay(profileId: Long, epochDay: Long, daysAgo: Int): List<StepDay> {
+    private suspend fun pullStepsForDay(
+        profileId: Long,
+        epochDay: Long,
+        daysAgo: Int,
+        time: TimeSource,
+    ): List<StepDay> {
+        val dayStartMs = time.dayStartEpochMs(epochDay)
+        val detailReq = RingPayloads.buildDetailSportQueryPayload(daysAgo)
+        val detailFrames = command.collectUntil(
+            cmd = Opcodes.GET_STEP_SOMEDAY_DETAIL,
+            payload = detailReq,
+            shouldStop = { it.error || RingPayloads.isDetailSportEndPacket(it.payload) },
+            maxPackets = 98,
+            timeoutMs = STREAM_TIMEOUT_MS,
+        )
+        val detailParse = if (detailFrames.isNotEmpty() && detailFrames.none { it.error }) {
+            RingPayloads.parseDetailSportHourly(detailFrames.map { it.payload }, epochDay, dayStartMs)
+        } else {
+            null
+        }
+
         val day = if (daysAgo == 0) {
             val todayTotal = command.request(Opcodes.GET_STEP_TODAY, null)
                 ?.takeIf { !it.error }
                 ?.let { RingPayloads.parseStepToday(it.payload, epochDay) }
-            if (todayTotal != null && todayTotal.steps > 0) {
-                todayTotal
-            } else {
-                // Mirror QRing StepDetailRepository: also check 0x43 (15-min step detail)
-                // for today when 0x48 reports 0 steps, keeping whichever has more steps.
-                val detailReq = RingPayloads.buildDetailSportQueryPayload(0)
-                val detailFrames = command.collectUntil(
-                    cmd = Opcodes.GET_STEP_SOMEDAY_DETAIL,
-                    payload = detailReq,
-                    shouldStop = { it.error || RingPayloads.isDetailSportEndPacket(it.payload) },
-                    maxPackets = 98,
-                    timeoutMs = STREAM_TIMEOUT_MS,
-                )
-                val detailDay = if (detailFrames.isNotEmpty() && detailFrames.none { it.error }) {
-                    RingPayloads.parseDetailSportPackets(detailFrames.map { it.payload }, epochDay)
-                } else {
-                    null
+
+            if (detailParse != null) {
+                val hoursToStore = detailParse.hours.map { it.copy(profileId = profileId) }.toMutableList()
+                if (todayTotal != null && todayTotal.steps > detailParse.day.steps) {
+                    val nowHour = time.nowMillis() / 3_600_000L
+                    val extraSteps = todayTotal.steps - detailParse.day.steps
+                    val extraDist = (todayTotal.distanceMeters - detailParse.day.distanceMeters).coerceAtLeast(0)
+                    val extraCal = (todayTotal.calories - detailParse.day.calories).coerceAtLeast(0)
+                    val idx = hoursToStore.indexOfFirst { it.epochHour == nowHour }
+                    if (idx >= 0) {
+                        val existing = hoursToStore[idx]
+                        hoursToStore[idx] = existing.copy(
+                            steps = existing.steps + extraSteps,
+                            distanceMeters = existing.distanceMeters + extraDist,
+                            calories = existing.calories + extraCal,
+                        )
+                    } else {
+                        hoursToStore.add(
+                            com.kschulz.aro.data.model.StepHour(
+                                profileId = profileId,
+                                epochHour = nowHour,
+                                steps = extraSteps,
+                                distanceMeters = extraDist,
+                                calories = extraCal,
+                            ),
+                        )
+                    }
                 }
-                if (detailDay != null && detailDay.steps > (todayTotal?.steps ?: 0)) {
-                    detailDay
-                } else {
+                health.upsertStepHours(profileId, hoursToStore)
+                if (todayTotal != null && todayTotal.steps >= detailParse.day.steps) {
                     todayTotal
+                } else {
+                    detailParse.day
                 }
+            } else {
+                todayTotal
             }
         } else {
-            val detailReq = RingPayloads.buildDetailSportQueryPayload(daysAgo)
-            val detailFrames = command.collectUntil(
-                cmd = Opcodes.GET_STEP_SOMEDAY_DETAIL,
-                payload = detailReq,
-                shouldStop = { it.error || RingPayloads.isDetailSportEndPacket(it.payload) },
-                maxPackets = 98,
-                timeoutMs = STREAM_TIMEOUT_MS,
-            )
-            if (detailFrames.isNotEmpty() && detailFrames.none { it.error }) {
-                RingPayloads.parseDetailSportPackets(detailFrames.map { it.payload }, epochDay)
+            if (detailParse != null) {
+                health.upsertStepHours(profileId, detailParse.hours.map { it.copy(profileId = profileId) })
+                detailParse.day
             } else {
                 val req = byteArrayOf(daysAgo.toByte())
                 val totalFrames = command.collectUntil(
@@ -841,6 +867,7 @@ class SyncEngine @Inject constructor(
                 RingPayloads.parseTotalSportPackets(packets, epochDay)
             }
         } ?: return emptyList()
+
         val stored = day.copy(profileId = profileId)
         health.upsertSteps(profileId, listOf(stored))
         return listOf(stored)
